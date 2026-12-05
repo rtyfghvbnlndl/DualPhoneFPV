@@ -31,6 +31,8 @@
 armeabi-v7a、arm64-v8a、x86、x86_64 设备上；没有按 ABI 拆包。
 
 兼容版不是主线降级：主线仍走 Camera2，兼容版只在 `compat` flavor 中编译 Camera1 代码。
+实测兼容版在测试机（Android 10，Camera1 路径）为 1280x720@30fps，熄屏 10 秒后仍保持
+31fps / 4.4Mbps。
 
 ## 目录
 
