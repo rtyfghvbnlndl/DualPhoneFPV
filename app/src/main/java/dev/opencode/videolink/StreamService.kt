@@ -1,4 +1,4 @@
-package dev.opencode.videolink
+﻿package dev.opencode.videolink
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -7,7 +7,6 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
@@ -26,6 +25,9 @@ class StreamService : Service() {
         private const val TAG = "VideoLink"
         private const val CHANNEL_ID = "videolink_stream"
         private const val NOTIFICATION_ID = 41
+        // ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA / LOCATION（API 29+），用字面量避免 4.4 类校验
+        private const val FGS_CAMERA = 4
+        private const val FGS_LOCATION = 8
         const val ACTION_START = "dev.opencode.videolink.action.START_STREAM_FG"
         const val ACTION_STOP = "dev.opencode.videolink.action.STOP_STREAM_FG"
         const val ACTION_REQUEST_STOP = "dev.opencode.videolink.action.REQUEST_STOP_STREAM"
@@ -67,7 +69,7 @@ class StreamService : Service() {
                 startForeground(
                     NOTIFICATION_ID,
                     buildNotification(),
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                    FGS_CAMERA
                 )
             } else {
                 startForeground(NOTIFICATION_ID, buildNotification())
@@ -91,8 +93,8 @@ class StreamService : Service() {
                 android.content.pm.PackageManager.PERMISSION_GRANTED)
         try {
             if (Build.VERSION.SDK_INT >= 29) {
-                var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-                if (withLocation) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+                var types = FGS_CAMERA
+                if (withLocation) types = types or FGS_LOCATION
                 startForeground(NOTIFICATION_ID, buildNotification(), types)
             } else {
                 startForeground(NOTIFICATION_ID, buildNotification())
@@ -122,7 +124,7 @@ class StreamService : Service() {
     }
 
     private fun buildNotification(): Notification {
-        val immutable = if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0
+        val immutable = if (Build.VERSION.SDK_INT >= 23) 0x04000000 else 0
         val open = PendingIntent.getActivity(
             this,
             0,
@@ -208,3 +210,4 @@ class StreamService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 }
+

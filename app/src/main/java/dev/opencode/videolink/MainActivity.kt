@@ -388,7 +388,8 @@ class MainActivity : Activity() {
         stopReceiver = r
         val filter = IntentFilter(StreamService.ACTION_REQUEST_STOP)
         if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(r, filter, Context.RECEIVER_NOT_EXPORTED)
+            // Context.RECEIVER_NOT_EXPORTED == 0x4；用字面量避免旧系统类校验
+            registerReceiver(r, filter, 0x4)
         } else {
             registerReceiver(r, filter)
         }
