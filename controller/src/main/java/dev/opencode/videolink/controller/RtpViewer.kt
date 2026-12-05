@@ -1,0 +1,341 @@
+package dev.opencode.videolink.controller
+
+import android.media.MediaCodec
+import android.media.MediaFormat
+import android.media.MediaMuxer
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import android.view.Surface
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.nio.ByteBuffer
+import java.util.concurrent.LinkedBlockingQueue
+
+/**
+ * 接收 VideoLink 的 RTP/H.264（payload 96），MediaCodec 硬解，Surface 直接显示。
+ * 同时统计链路质量（帧率/码率/丢包），并支持把收到的码流录制为 MP4。
+ */
+class RtpViewer(
+    private val port: Int,
+    private val surface: Surface,
+    private val onState: (String) -> Unit,
+    private val onSize: (Int, Int) -> Unit,
+    private val onStats: (fps: Int, kbps: Int, lossPct: Float, queue: Int) -> Unit
+) {
+    private val tag = "VideoLinkCtl"
+    private val ui = Handler(Looper.getMainLooper())
+
+    @Volatile
+    private var running = true
+    private var socket: DatagramSocket? = null
+    private val aus = LinkedBlockingQueue<ByteArray>(4)
+
+    private var sps: ByteArray? = null
+    private var pps: ByteArray? = null
+    private var decoder: MediaCodec? = null
+
+    @Volatile
+    var width = 1280
+    @Volatile
+    var height = 720
+
+    // 录制状态
+    private val recLock = Any()
+    private var recordingTarget: File? = null
+    private var muxer: MediaMuxer? = null
+    private var trackIndex = -1
+    private var recSamples = 0L
+
+    fun start() {
+        Thread({ receiveLoop() }, "RtpRx").start()
+        Thread({ decodeLoop() }, "RtpDec").start()
+    }
+
+    fun startRecording(file: File) {
+        synchronized(recLock) {
+            closeMuxerLocked()
+            recordingTarget = file
+            recSamples = 0
+        }
+    }
+
+    fun stopRecording(): File? {
+        synchronized(recLock) {
+            val target = recordingTarget
+            val samples = recSamples
+            closeMuxerLocked()
+            recordingTarget = null
+            return if (samples > 0) target else null
+        }
+    }
+
+    fun stop() {
+        running = false
+        try {
+            socket?.close()
+        } catch (_: Exception) {
+        }
+        synchronized(recLock) {
+            closeMuxerLocked()
+            recordingTarget = null
+            recSamples = 0
+        }
+        try {
+            decoder?.stop()
+        } catch (_: Exception) {
+        }
+        try {
+            decoder?.release()
+        } catch (_: Exception) {
+        }
+        decoder = null
+    }
+
+    private fun receiveLoop() {
+        try {
+            val s = DatagramSocket(port)
+            socket = s
+            val buf = ByteArray(65536)
+            var fu: ByteArrayOutputStream? = null
+            val nals = ArrayList<ByteArray>()
+
+            var lastStatus = 0L
+            var lastStats = System.currentTimeMillis()
+            var auSince = 0
+            var bytesSince = 0L
+            var lost = 0L
+            var pkts = 0L
+            var lastSeq = -1
+
+            while (running) {
+                val p = DatagramPacket(buf, buf.size)
+                s.receive(p)
+                val len = p.length
+                if (len < 13) continue
+                val pt = buf[1].toInt() and 0x7F
+                if (pt != 96) continue
+
+                // RTP 序号丢包统计
+                val seq = ((buf[2].toInt() and 0xFF) shl 8) or (buf[3].toInt() and 0xFF)
+                if (lastSeq >= 0) {
+                    val diff = (seq - lastSeq + 65536) % 65536
+                    if (diff in 2..1000) lost += diff - 1
+                }
+                lastSeq = seq
+                pkts++
+                bytesSince += len
+
+                val marker = (buf[1].toInt() and 0x80) != 0
+                val payloadLen = len - 12
+                if (payloadLen <= 0) continue
+                val b0 = buf[12].toInt() and 0xFF
+
+                if ((b0 and 0x1F) == 28 && payloadLen >= 3) {
+                    val b1 = buf[13].toInt() and 0xFF
+                    val start = (b1 and 0x80) != 0
+                    val end = (b1 and 0x40) != 0
+                    val type = b1 and 0x1F
+                    if (start) {
+                        fu = ByteArrayOutputStream()
+                        fu?.write((b0 and 0xE0) or type)
+                    }
+                    fu?.write(buf, 14, payloadLen - 2)
+                    if (end) {
+                        fu?.let { nals.add(it.toByteArray()) }
+                        fu = null
+                    }
+                } else {
+                    nals.add(buf.copyOfRange(12, len))
+                }
+
+                if (marker && nals.isNotEmpty()) {
+                    captureConfig(nals)
+                    val key = nals.any { (it[0].toInt() and 0x1F) == 5 }
+                    val au = joinAnnexB(nals)
+                    maybeRecord(au, key)
+                    while (aus.size >= 3) aus.poll()
+                    aus.offer(au)
+                    auSince++
+                    nals.clear()
+                    fu = null
+
+                    val now = System.currentTimeMillis()
+                    if (now - lastStatus > 1000) {
+                        lastStatus = now
+                        ui.post { onState("接收中 ${width}x$height") }
+                    }
+                    if (now - lastStats >= 1000) {
+                        lastStats = now
+                        val fps = auSince
+                        val kbps = (bytesSince * 8 / 1000).toInt()
+                        val total = pkts + lost
+                        val lossPct = if (total > 0) lost * 100f / total else 0f
+                        val q = aus.size
+                        ui.post { onStats(fps, kbps, lossPct, q) }
+                        auSince = 0
+                        bytesSince = 0
+                        lost = 0
+                        pkts = 0
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            if (running) ui.post { onState("接收错误: ${e.message}") }
+        }
+    }
+
+    private fun closeMuxerLocked() {
+        try {
+            muxer?.stop()
+        } catch (_: Exception) {
+        }
+        try {
+            muxer?.release()
+        } catch (_: Exception) {
+        }
+        muxer = null
+        trackIndex = -1
+    }
+
+    private fun maybeRecord(au: ByteArray, key: Boolean) {
+        synchronized(recLock) {
+            val target = recordingTarget ?: return
+            val s = sps ?: return
+            val p = pps ?: return
+            if (muxer == null) {
+                if (!key) return
+                try {
+                    val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
+                    fmt.setByteBuffer("csd-0", ByteBuffer.wrap(byteArrayOf(0, 0, 0, 1) + s))
+                    fmt.setByteBuffer("csd-1", ByteBuffer.wrap(byteArrayOf(0, 0, 0, 1) + p))
+                    val m = MediaMuxer(target.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                    trackIndex = m.addTrack(fmt)
+                    m.start()
+                    muxer = m
+                } catch (e: Exception) {
+                    Log.w(tag, "muxer init failed: ${e.message}")
+                    return
+                }
+            }
+            try {
+                val info = MediaCodec.BufferInfo()
+                info.set(
+                    0,
+                    au.size,
+                    System.nanoTime() / 1000,
+                    if (key) MediaCodec.BUFFER_FLAG_SYNC_FRAME else 0
+                )
+                muxer?.writeSampleData(trackIndex, ByteBuffer.wrap(au), info)
+                recSamples++
+            } catch (e: Exception) {
+                Log.w(tag, "record write failed: ${e.message}")
+            }
+        }
+    }
+
+    private fun captureConfig(nals: List<ByteArray>) {
+        for (n in nals) {
+            val t = n[0].toInt() and 0x1F
+            if (t == 7) sps = n
+            if (t == 8) pps = n
+        }
+    }
+
+    private fun joinAnnexB(nals: List<ByteArray>): ByteArray {
+        val out = ByteArrayOutputStream()
+        for (n in nals) {
+            out.write(byteArrayOf(0, 0, 0, 1))
+            out.write(n)
+        }
+        return out.toByteArray()
+    }
+
+    private fun ensureDecoder(): Boolean {
+        decoder?.let { return true }
+        return try {
+            val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
+            val s = sps
+            val p = pps
+            if (s != null && p != null) {
+                fmt.setByteBuffer("csd-0", ByteBuffer.wrap(byteArrayOf(0, 0, 0, 1) + s))
+                fmt.setByteBuffer("csd-1", ByteBuffer.wrap(byteArrayOf(0, 0, 0, 1) + p))
+            }
+            val d = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            d.configure(fmt, surface, null, 0)
+            d.start()
+            decoder = d
+            true
+        } catch (e: Exception) {
+            ui.post { onState("解码器初始化失败: ${e.message}") }
+            false
+        }
+    }
+
+    private fun decodeLoop() {
+        while (running) {
+            val au = aus.poll()
+            if (au == null) {
+                Thread.sleep(5)
+                continue
+            }
+            if (!ensureDecoder()) {
+                Thread.sleep(50)
+                continue
+            }
+            val codec = decoder ?: continue
+            try {
+                val idx = codec.dequeueInputBuffer(10_000)
+                if (idx < 0) continue
+                val input = if (Build.VERSION.SDK_INT >= 21) {
+                    codec.getInputBuffer(idx)
+                } else {
+                    codec.inputBuffers.getOrNull(idx)
+                }
+                if (input == null) {
+                    codec.queueInputBuffer(idx, 0, 0, 0, 0)
+                    continue
+                }
+                input.clear()
+                if (input.remaining() < au.size) {
+                    codec.queueInputBuffer(idx, 0, 0, 0, 0)
+                    continue
+                }
+                input.put(au)
+                codec.queueInputBuffer(idx, 0, au.size, System.nanoTime() / 1000, 0)
+                drain(codec)
+            } catch (e: Exception) {
+                Log.w(tag, "feed failed: ${e.message}")
+            }
+        }
+    }
+
+    private fun drain(codec: MediaCodec) {
+        val info = MediaCodec.BufferInfo()
+        while (true) {
+            val out = codec.dequeueOutputBuffer(info, 0)
+            when {
+                out == MediaCodec.INFO_TRY_AGAIN_LATER -> return
+                out == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                    try {
+                        val f = codec.outputFormat
+                        val w = f.getInteger("width")
+                        val h = f.getInteger("height")
+                        if (w > 0 && h > 0) {
+                            width = w
+                            height = h
+                            ui.post { onSize(w, h) }
+                        }
+                    } catch (_: Exception) {
+                    }
+                    continue
+                }
+                out >= 0 -> codec.releaseOutputBuffer(out, true)
+                else -> return
+            }
+        }
+    }
+}

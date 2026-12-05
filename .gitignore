@@ -1,0 +1,18 @@
+# Build / IDE
+.gradle/
+build/
+*/build/
+.idea/
+*.iml
+captures/
+*.hprof
+
+# Local machine configuration
+local.properties
+keystore.properties
+*.jks
+*.keystore
+
+# OS / editor
+.DS_Store
+Thumbs.db

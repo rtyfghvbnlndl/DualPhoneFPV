@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Android 4.4 兼容主题；Android 5.0+ 由 values-v21 覆盖为 Material。 -->
+    <style name="AppTheme" parent="@android:style/Theme.Holo.Light.NoActionBar" />
+</resources>
