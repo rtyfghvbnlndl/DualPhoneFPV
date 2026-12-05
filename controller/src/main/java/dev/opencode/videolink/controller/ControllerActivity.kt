@@ -110,6 +110,8 @@ class ControllerActivity : Activity(), SurfaceHolder.Callback {
     private var autoConnect = false
     private var fullscreen = false
     private var demoMode = false
+    private val legacyUi = android.os.Build.VERSION.SDK_INT < 21
+    private val warnPrefix = if (legacyUi) "! " else "⚠ "
 
     // 控制鉴权
     @Volatile
@@ -294,6 +296,11 @@ class ControllerActivity : Activity(), SurfaceHolder.Callback {
         }
 
         bindViews()
+        if (legacyUi) {
+            // 4.4 字体没有 ⚙ 字形，用中文替代
+            btnSettings.text = "设置"
+            btnSettings.textSize = 12f
+        }
 
         val hostExtra = intent?.getStringExtra("host")
         etSource.setText(hostExtra ?: prefs.getString("host", "") ?: "")
@@ -1172,7 +1179,7 @@ class ControllerActivity : Activity(), SurfaceHolder.Callback {
         if (warningText == "SIGNAL LOST") {
             lines.add("SIGNAL LOST" to 1f)
         } else if (warningActive) {
-            lines.add("⚠ $warningText" to 1f)
+            lines.add("$warnPrefix$warningText" to 1f)
         }
 
         osdLines = lines
@@ -1264,7 +1271,7 @@ class ControllerActivity : Activity(), SurfaceHolder.Callback {
         }
         pill("+") { map.zoomBy(1) }
         pill("-") { map.zoomBy(-1) }
-        pill("◎") { map.recenter() }
+        pill(if (legacyUi) "中" else "◎") { map.recenter() }
         pill("关闭") { dialog.dismiss() }
 
         root.addView(bar, FrameLayout.LayoutParams(
@@ -1304,7 +1311,6 @@ class ControllerActivity : Activity(), SurfaceHolder.Callback {
         permissions: Array<out String>,
         grantResults: IntArray
     ) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == 2 && grantResults.isNotEmpty() &&
             grantResults[0] == PackageManager.PERMISSION_GRANTED
         ) {
@@ -1381,7 +1387,7 @@ class ControllerActivity : Activity(), SurfaceHolder.Callback {
         for (i in osdLines.indices) {
             val (textContent, alpha) = osdLines[i]
             val isWarning = warningActive &&
-                (textContent == "SIGNAL LOST" || textContent.startsWith("⚠"))
+                (textContent == "SIGNAL LOST" || textContent.startsWith(warnPrefix))
             val base = if (isWarning) 0xFFFF453A.toInt() else 0xFF30D158.toInt()
             val a = if (isWarning) (if (blinkOn) 1f else 0.25f) else alpha
             val start = sb.length

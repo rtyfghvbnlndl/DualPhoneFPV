@@ -1,11 +1,10 @@
 ﻿package dev.opencode.videolink
 
 import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
+import android.content.pm.ServiceInfo
 import android.content.Intent
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -25,9 +24,6 @@ class StreamService : Service() {
         private const val TAG = "VideoLink"
         private const val CHANNEL_ID = "videolink_stream"
         private const val NOTIFICATION_ID = 41
-        // ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA / LOCATION（API 29+），用字面量避免 4.4 类校验
-        private const val FGS_CAMERA = 4
-        private const val FGS_LOCATION = 8
         const val ACTION_START = "dev.opencode.videolink.action.START_STREAM_FG"
         const val ACTION_STOP = "dev.opencode.videolink.action.STOP_STREAM_FG"
         const val ACTION_REQUEST_STOP = "dev.opencode.videolink.action.REQUEST_STOP_STREAM"
@@ -69,7 +65,7 @@ class StreamService : Service() {
                 startForeground(
                     NOTIFICATION_ID,
                     buildNotification(),
-                    FGS_CAMERA
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
                 )
             } else {
                 startForeground(NOTIFICATION_ID, buildNotification())
@@ -93,8 +89,8 @@ class StreamService : Service() {
                 android.content.pm.PackageManager.PERMISSION_GRANTED)
         try {
             if (Build.VERSION.SDK_INT >= 29) {
-                var types = FGS_CAMERA
-                if (withLocation) types = types or FGS_LOCATION
+                var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                if (withLocation) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
                 startForeground(NOTIFICATION_ID, buildNotification(), types)
             } else {
                 startForeground(NOTIFICATION_ID, buildNotification())
@@ -110,21 +106,11 @@ class StreamService : Service() {
 
     private fun createChannel() {
         if (Build.VERSION.SDK_INT < 26) return
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val ch = NotificationChannel(
-            CHANNEL_ID,
-            "图传推流",
-            NotificationManager.IMPORTANCE_LOW
-        ).apply {
-            description = "熄屏/后台保持图传与遥测"
-            setShowBadge(false)
-            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
-        }
-        nm.createNotificationChannel(ch)
+        NotificationChannelCompat.create(this, CHANNEL_ID)
     }
 
     private fun buildNotification(): Notification {
-        val immutable = if (Build.VERSION.SDK_INT >= 23) 0x04000000 else 0
+        val immutable = if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0
         val open = PendingIntent.getActivity(
             this,
             0,
@@ -137,8 +123,10 @@ class StreamService : Service() {
             Intent(this, StreamService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_UPDATE_CURRENT or immutable
         )
-        val builder = if (Build.VERSION.SDK_INT >= 26) {
-            Notification.Builder(this, CHANNEL_ID)
+        val builder: Notification.Builder = if (Build.VERSION.SDK_INT >= 26) {
+            Notification.Builder::class.java
+                .getConstructor(Context::class.java, String::class.java)
+                .newInstance(this, CHANNEL_ID)
         } else {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
@@ -210,4 +198,5 @@ class StreamService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 }
+
 

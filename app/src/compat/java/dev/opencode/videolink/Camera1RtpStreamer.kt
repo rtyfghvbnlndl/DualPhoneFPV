@@ -7,22 +7,23 @@ import android.hardware.Camera
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
-import android.os.Bundle
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
+import android.view.Surface
 import java.nio.ByteBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
 /**
- * 兼容版（Android 4.4 / API 19-20）推流：
- * Camera1 NV21 预览回调 -> 颜色空间转换 -> MediaCodec H.264 -> RTP/UDP 或 TCP。
+ * 兼容版（Android 4.4 / API 19+）推流：
+ * Camera1 -> SurfaceTexture -> GLES -> MediaCodec 输入 Surface -> H.264。
  *
- * 不引用任何 android.hardware.camera2 类，避免 4.4 上类加载失败。
- * 720p 软件转换较重，低端双核设备自动降到 640x480；四核及以上允许 720p。
+ * 不引用 android.hardware.camera2，也不要求编码器支持 YUV 输入；
+ * 独立 GL 线程消费预览帧，熄屏后不依赖 Activity 的 TextureView。
  */
 @Suppress("DEPRECATION", "UNUSED_PARAMETER")
 class Camera1RtpStreamer(
@@ -34,7 +35,7 @@ class Camera1RtpStreamer(
     useCbr: Boolean,
     useLowLatency: Boolean,
     ultra: Boolean,
-    private val previewTexture: SurfaceTexture?,
+    previewTexture: SurfaceTexture?,
     private val statistic: (String) -> Unit
 ) : RtpStreamer {
 
@@ -53,23 +54,23 @@ class Camera1RtpStreamer(
     }
     private val cameraThread = HandlerThread("VideoLinkCam1").apply { start() }
     private val camHandler = Handler(cameraThread.looper)
-    private val drainThread = HandlerThread("VideoLinkCam1Drain").apply { start() }
-    private val drainHandler = Handler(drainThread.looper)
-    private var ownTexture: SurfaceTexture? = null
+    private val renderThread = HandlerThread("VideoLinkCam1GL").apply { start() }
+    private val renderHandler = Handler(renderThread.looper)
 
     private var camera: Camera? = null
     private var codec: MediaCodec? = null
+    private var encoderSurface: Surface? = null
     private var encoderThread: Thread? = null
-    private var inputBuffers: Array<ByteBuffer> = emptyArray()
     private var outputBuffers: Array<ByteBuffer> = emptyArray()
+
+    @Volatile
+    private var renderer: Camera1GlRenderer? = null
 
     @Volatile
     private var running = false
     private var width = 640
     private var height = 480
     private var fps = 30
-    private var colorFormat = MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
-    private var frameBytes = width * height * 3 / 2
     private var configuredBitrate = 2_000_000
 
     private var lastStatsAt = 0L
@@ -78,20 +79,6 @@ class Camera1RtpStreamer(
     private var pipeSumMs = 0L
     private var pipeCount = 0L
     private var dropped = 0L
-
-    private val previewCallback = Camera.PreviewCallback { data, cam ->
-        if (!running || data == null) return@PreviewCallback
-        try {
-            encodeFrame(data)
-        } catch (e: Exception) {
-            Log.w(TAG, "camera1 frame failed: ${e.message}")
-        } finally {
-            try {
-                cam.addCallbackBuffer(data)
-            } catch (_: Exception) {
-            }
-        }
-    }
 
     override fun start() {
         running = true
@@ -103,6 +90,7 @@ class Camera1RtpStreamer(
             } catch (e: Exception) {
                 failure = e
                 running = false
+                Log.e(TAG, "camera1 open failed", e)
             } finally {
                 latch.countDown()
             }
@@ -111,7 +99,7 @@ class Camera1RtpStreamer(
             running = false
             throw IllegalStateException("相机线程未启动")
         }
-        if (!latch.await(8, TimeUnit.SECONDS)) {
+        if (!latch.await(10, TimeUnit.SECONDS)) {
             running = false
             throw IllegalStateException("Camera1 启动超时")
         }
@@ -125,7 +113,6 @@ class Camera1RtpStreamer(
         val size = choosePreviewSize(params)
         width = size.width
         height = size.height
-        frameBytes = width * height * 3 / 2
         configureFps(params)
         params.previewFormat = ImageFormat.NV21
         params.setPreviewSize(width, height)
@@ -142,47 +129,75 @@ class Camera1RtpStreamer(
         }
         c.parameters = params
 
-        // 用自己的 SurfaceTexture 并持续 updateTexImage，避免依赖 TextureView：
-        // 熄屏/后台时 TextureView 的 Surface 会被销毁，Camera1 预览会停。
-        val tex = SurfaceTexture(0)
-        ownTexture = tex
-        tex.setDefaultBufferSize(width, height)
-        val frameListener = SurfaceTexture.OnFrameAvailableListener {
-            try {
-                tex.updateTexImage()
-            } catch (_: Exception) {
-            }
-        }
-        if (Build.VERSION.SDK_INT >= 21) {
-            tex.setOnFrameAvailableListener(frameListener, drainHandler)
-        } else {
-            // API 19 只有单参数版本；SurfaceTexture 在相机线程创建，回调也在该 Looper。
-            tex.setOnFrameAvailableListener(frameListener)
-        }
-        try {
-            c.setPreviewTexture(tex)
-        } catch (e: Exception) {
-            Log.w(TAG, "setPreviewTexture failed, trying null display: ${e.message}")
-            try {
-                c.setPreviewDisplay(null)
-            } catch (e2: Exception) {
-                throw IllegalStateException("相机预览初始化失败: ${e2.message}")
-            }
-        }
-
-        startEncoder()
+        startEncoderSurface()
+        createRenderer()
+        val st = renderer?.surfaceTexture
+            ?: throw IllegalStateException("GL 渲染器初始化失败")
+        c.setPreviewTexture(st)
         encoderThread = Thread({ encoderLoop() }, "VideoLinkEnc1").apply { start() }
-
-        c.setPreviewCallbackWithBuffer(previewCallback)
-        repeat(3) {
-            c.addCallbackBuffer(ByteArray(frameBytes))
-        }
         c.startPreview()
-        Log.i(TAG, "camera1 started ${width}x${height}@$fps fmt=$colorFormat")
+        Log.i(TAG, "camera1 started ${width}x${height}@$fps surface input")
     }
 
-    private fun choosePreviewSize(params: Camera.Parameters): Camera.Size {
-        val sizes = params.supportedPreviewSizes
+    private fun createRenderer() {
+        val surface = encoderSurface ?: throw IllegalStateException("编码 Surface 未就绪")
+        val latch = CountDownLatch(1)
+        var error: Exception? = null
+        renderHandler.post {
+            try {
+                val r = Camera1GlRenderer(surface, width, height)
+                renderer = r
+                val st = r.surfaceTexture
+                st.setOnFrameAvailableListener {
+                    val active = renderer ?: return@setOnFrameAvailableListener
+                    try {
+                        active.drawFrame(st.timestamp)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "camera1 gl draw failed: ${e.message}")
+                    }
+                }
+            } catch (e: Exception) {
+                error = e
+            } finally {
+                latch.countDown()
+            }
+        }
+        if (!latch.await(5, TimeUnit.SECONDS)) {
+            throw IllegalStateException("GL 渲染器启动超时")
+        }
+        error?.let { throw it }
+    }
+
+    private fun startEncoderSurface() {
+        configuredBitrate = (width.toLong() * height * fps * 0.12).toLong()
+            .coerceIn(1_000_000L, 8_000_000L).toInt()
+        val c = MediaCodec.createEncoderByType(MIME)
+        val format = MediaFormat.createVideoFormat(MIME, width, height)
+        format.setInteger(
+            MediaFormat.KEY_COLOR_FORMAT,
+            MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+        )
+        format.setInteger(MediaFormat.KEY_BIT_RATE, configuredBitrate)
+        format.setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+        format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+        c.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        val input = try {
+            c.createInputSurface()
+        } catch (e: Exception) {
+            try {
+                c.release()
+            } catch (_: Exception) {
+            }
+            throw IllegalStateException("编码器不支持 Surface 输入", e)
+        }
+        c.start()
+        codec = c
+        encoderSurface = input
+        outputBuffers = c.outputBuffers
+        Log.i(TAG, "camera1 encoder surface ${width}x${height}@$fps ${configuredBitrate / 1000}kbps")
+    }
+
+    private fun choosePreviewSize(params: Camera.Parameters): Camera.Size {        val sizes = params.supportedPreviewSizes
         if (sizes.isNullOrEmpty()) {
             return params.previewSize
                 ?: throw IllegalStateException("相机没有可用预览尺寸")
@@ -193,10 +208,9 @@ class Camera1RtpStreamer(
         val under = sizes.filter { it.width.toLong() * it.height <= limit }
         val pool = if (under.isNotEmpty()) under else sizes
         val wide = pool.filter { abs(it.width * 9 - it.height * 16) <= it.width }
-        val chosen = (if (wide.isNotEmpty()) wide else pool).maxByOrNull {
+        return (if (wide.isNotEmpty()) wide else pool).maxByOrNull {
             it.width.toLong() * it.height
         } ?: sizes.minByOrNull { it.width.toLong() * it.height }!!
-        return chosen
     }
 
     private fun configureFps(params: Camera.Parameters) {
@@ -208,97 +222,17 @@ class Camera1RtpStreamer(
         Log.i(TAG, "camera1 fps ranges=" + ranges.joinToString { "${it[0] / 1000}-${it[1] / 1000}" })
         val fixed30 = ranges.firstOrNull { it[0] >= 30000 && it[1] <= 30000 }
         val best = fixed30
-            ?: ranges.filter { it[1] <= 30000 }.maxByOrNull { it[0] }
+            ?: ranges.filter { it[1] in 1..30000 }.maxByOrNull { it[0] }
             ?: ranges.minByOrNull { it[1] }
-        if (best != null) {
-            try {
-                params.setPreviewFpsRange(best[0], best[1])
-            } catch (_: Exception) {
-            }
-            fps = (best[1] / 1000).coerceIn(10, 30)
+        if (best == null || best[1] <= 0) {
+            fps = 30
+            return
         }
-    }
-
-    private fun startEncoder() {
-        configuredBitrate = (width.toLong() * height * fps * 0.12).toLong()
-            .coerceIn(1_000_000L, 8_000_000L).toInt()
-
-        val attempts = intArrayOf(
-            MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar,
-            MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar
-        )
-        var lastError: Exception? = null
-        for (fmt in attempts) {
-            var c: MediaCodec? = null
-            try {
-                c = MediaCodec.createEncoderByType(MIME)
-                val format = MediaFormat.createVideoFormat(MIME, width, height)
-                format.setInteger(MediaFormat.KEY_COLOR_FORMAT, fmt)
-                format.setInteger(MediaFormat.KEY_BIT_RATE, configuredBitrate)
-                format.setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                c.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                c.start()
-                codec = c
-                colorFormat = fmt
-                inputBuffers = c.inputBuffers
-                outputBuffers = c.outputBuffers
-                Log.i(TAG, "camera1 encoder fmt=$fmt ${width}x${height}@$fps ${configuredBitrate / 1000}kbps")
-                return
-            } catch (e: Exception) {
-                lastError = e
-                Log.w(TAG, "encoder color fmt=$fmt failed: ${e.message}")
-                try {
-                    c?.release()
-                } catch (_: Exception) {
-                }
-            }
-        }
-        throw lastError ?: IllegalStateException("H.264 编码器初始化失败")
-    }
-
-    private fun encodeFrame(data: ByteArray) {
-        val c = codec ?: return
-        if (data.size < frameBytes) return
-        val index = try {
-            c.dequeueInputBuffer(0)
+        try {
+            params.setPreviewFpsRange(best[0], best[1])
         } catch (_: Exception) {
-            return
         }
-        if (index < 0) {
-            dropped++
-            return
-        }
-        val buffer = inputBuffers.getOrNull(index) ?: c.inputBuffers.getOrNull(index) ?: return
-        buffer.clear()
-        if (buffer.capacity() < frameBytes) {
-            c.queueInputBuffer(index, 0, 0, 0, 0)
-            dropped++
-            return
-        }
-        buffer.put(data, 0, width * height)
-        if (colorFormat == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar) {
-            var i = width * height
-            val end = width * height + width * height / 2
-            while (i + 1 < end) {
-                buffer.put(data[i + 1])
-                buffer.put(data[i])
-                i += 2
-            }
-        } else {
-            var i = width * height
-            val end = width * height + width * height / 2
-            while (i + 1 < end) {
-                buffer.put(data[i + 1])
-                i += 2
-            }
-            i = width * height
-            while (i + 1 < end) {
-                buffer.put(data[i])
-                i += 2
-            }
-        }
-        c.queueInputBuffer(index, 0, frameBytes, System.nanoTime() / 1000, 0)
+        fps = (best[1] / 1000).coerceIn(10, 30)
     }
 
     private fun encoderLoop() {
@@ -416,7 +350,7 @@ class Camera1RtpStreamer(
         running = false
         telemetry?.close()
         try {
-            camera?.setPreviewCallbackWithBuffer(null)
+            camera?.setPreviewTexture(null)
         } catch (_: Exception) {
         }
         try {
@@ -428,11 +362,20 @@ class Camera1RtpStreamer(
         } catch (_: Exception) {
         }
         camera = null
-        try {
-            ownTexture?.release()
-        } catch (_: Exception) {
+
+        val renderLatch = CountDownLatch(1)
+        renderHandler.post {
+            try {
+                renderer?.release()
+            } catch (_: Exception) {
+            }
+            renderer = null
+            renderLatch.countDown()
         }
-        ownTexture = null
+        try {
+            renderLatch.await(1, TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+        }
 
         try {
             encoderThread?.join(800)
@@ -448,14 +391,18 @@ class Camera1RtpStreamer(
         } catch (_: Exception) {
         }
         codec = null
-        inputBuffers = emptyArray()
+        try {
+            encoderSurface?.release()
+        } catch (_: Exception) {
+        }
+        encoderSurface = null
         outputBuffers = emptyArray()
         sender.close()
         try {
             camHandler.removeCallbacksAndMessages(null)
             cameraThread.quitSafely()
-            drainHandler.removeCallbacksAndMessages(null)
-            drainThread.quitSafely()
+            renderHandler.removeCallbacksAndMessages(null)
+            renderThread.quitSafely()
         } catch (_: Exception) {
         }
     }

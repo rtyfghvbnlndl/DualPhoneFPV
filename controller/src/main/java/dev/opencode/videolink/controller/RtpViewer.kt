@@ -3,7 +3,6 @@ package dev.opencode.videolink.controller
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.media.MediaMuxer
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -290,11 +289,7 @@ class RtpViewer(
             try {
                 val idx = codec.dequeueInputBuffer(10_000)
                 if (idx < 0) continue
-                val input = if (Build.VERSION.SDK_INT >= 21) {
-                    codec.getInputBuffer(idx)
-                } else {
-                    codec.inputBuffers.getOrNull(idx)
-                }
+                val input = codec.inputBuffers.getOrNull(idx)
                 if (input == null) {
                     codec.queueInputBuffer(idx, 0, 0, 0, 0)
                     continue

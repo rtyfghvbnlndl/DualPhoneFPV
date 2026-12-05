@@ -388,8 +388,7 @@ class MainActivity : Activity() {
         stopReceiver = r
         val filter = IntentFilter(StreamService.ACTION_REQUEST_STOP)
         if (Build.VERSION.SDK_INT >= 33) {
-            // Context.RECEIVER_NOT_EXPORTED == 0x4；用字面量避免旧系统类校验
-            registerReceiver(r, filter, 0x4)
+            registerReceiver(r, filter, Context.RECEIVER_NOT_EXPORTED)
         } else {
             registerReceiver(r, filter)
         }
@@ -444,7 +443,6 @@ class MainActivity : Activity() {
         permissions: Array<out String>,
         grantResults: IntArray
     ) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == 3) {
             if (hasLocationPermission()) PhoneLocation.onPermissionGranted()
             return
@@ -514,12 +512,14 @@ class MainActivity : Activity() {
                     }
                 } catch (e: Exception) {
                     s.stop()
+                    android.util.Log.e("VideoLink", "stream start failed", e)
                     runOnUiThread {
                         starting = false
                         btnToggle.isEnabled = true
                         StreamService.stop(this)
                         fgRunning = false
-                        tvStatus.text = "启动失败：${e.message}"
+                        val reason = e.message ?: e.javaClass.simpleName
+                        tvStatus.text = "启动失败：$reason"
                     }
                 }
             }, "VideoLinkStart").start()

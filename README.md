@@ -21,7 +21,7 @@
 | | `modern`（主线） | `compat`（兼容版） |
 |---|---|---|
 | 最低系统 | Android 5.0（API 21） | **Android 4.4（API 19）** |
-| 相机 | Camera2 + MediaCodec Surface | Camera1 NV21 + 软件色彩转换 + MediaCodec |
+| 相机 | Camera2 + MediaCodec Surface | Camera1 → GLES → MediaCodec Surface |
 | 主题 | Material | Holo（Android 5.0+ 仍用 Material） |
 | 分包 | 原生多 dex | `MultiDexApplication` + AndroidX multidex |
 | 包名 | `dev.opencode.videolink` / `.controller` | `.compat` 后缀，可与主线共存 |
@@ -193,7 +193,7 @@ keyPassword=...
   避免 `startForegroundService()` 5 秒内未 `startForeground()` 被系统杀进程；
 - Android 14 声明 `camera|location` 类型，配合 `PARTIAL_WAKE_LOCK` 与 WiFi 高性能锁，
   按电源键熄屏后图传/遥测继续；
-- 兼容版 Camera1 使用独立的 SurfaceTexture 消费线程，不依赖 TextureView，熄屏也能继续；
+- 兼容版 Camera1 使用独立 GL 线程消费 SurfaceTexture，不依赖 TextureView，熄屏也能继续；
 - 通知上的「停止推流」可直接结束；
 - 实测（测试机熄屏 12 秒）：控制端仍为 31fps / 4.1Mbps，`cam→enc 86ms`，无断流。
 
@@ -333,10 +333,14 @@ ffplay -fflags nobuffer -flags low_delay -f h264 -listen 1 tcp://127.0.0.1:5000
 
 ## 已知限制
 
-- 兼容版（Android 4.4/5.0）使用 Camera1 + 软件 NV21 转换：上限 720p，实际 10–30fps，
-  取决于 CPU、光线和厂商 Camera1 实现；低端双核自动降到 640x480。
+- 兼容版（Android 4.4/5.0）使用 Camera1 → GLES → MediaCodec Surface：上限 720p，
+  实际 10–30fps，取决于 CPU/GPU、光线和厂商 Camera1 实现；低端双核自动降到 640x480。
+- 兼容版要求厂商 H.264 编码器支持 `COLOR_FormatSurface`（绝大多数 4.4 硬件编码器支持）；
+  4.4 模拟器的软件编码器不支持，会提示「编码器不支持 Surface 输入」，真机不受影响。
 - 兼容版在部分 MIUI/厂商 ROM 上首次安装后，除 Android 相机权限外，还需要在系统
   「相机权限/应用权限」里允许相机（AppOps）。主线不受影响。
+- Android 4.4 的 HTTPS 栈较旧，少数高德瓦片域名可能协商失败；地图会退回缓存/网格，
+  图传、遥测和控制不受影响。
 - UDP 丢包会花屏到下一个 IDR（≤1 秒），WiFi 差时可把 GOP 调小或换 5 GHz。
 - 改端口需同时改 `receiver/videolink.sdp` 里的 `m=video 5000 ...` 和 App 里的端口。
 - 实测时延不含显示器 VSync 与播放器缓冲；ffplay 观看通常再加 10–40 ms。

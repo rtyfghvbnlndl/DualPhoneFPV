@@ -3,7 +3,6 @@ package dev.opencode.videolink
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
-import android.location.GnssStatus
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
@@ -190,25 +189,12 @@ object PhoneLocation {
         persist(fix!!)
     }
 
-    @android.annotation.SuppressLint("NewApi")
     private fun registerGnss(ctx: Context, lm: LocationManager) {
         if (Build.VERSION.SDK_INT < 24) return
         if (gnssCallback != null) return
-        try {
-            val cb = object : GnssStatus.Callback() {
-                override fun onSatelliteStatusChanged(status: GnssStatus) {
-                    satellitesVisible = status.satelliteCount
-                    var used = 0
-                    for (i in 0 until status.satelliteCount) {
-                        if (status.usedInFix(i)) used++
-                    }
-                    satellitesUsed = used
-                }
-            }
-            lm.registerGnssStatusCallback(cb, null)
-            gnssCallback = cb
-        } catch (e: Exception) {
-            Log.w(TAG, "gnss status unavailable: ${e.message}")
+        gnssCallback = GnssCompat.register(lm) { visible, used ->
+            satellitesVisible = visible
+            satellitesUsed = used
         }
     }
 
