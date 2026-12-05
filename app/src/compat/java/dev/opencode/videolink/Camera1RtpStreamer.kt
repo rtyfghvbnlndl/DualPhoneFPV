@@ -8,6 +8,7 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.os.Bundle
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
@@ -52,6 +53,9 @@ class Camera1RtpStreamer(
     }
     private val cameraThread = HandlerThread("VideoLinkCam1").apply { start() }
     private val camHandler = Handler(cameraThread.looper)
+    private val drainThread = HandlerThread("VideoLinkCam1Drain").apply { start() }
+    private val drainHandler = Handler(drainThread.looper)
+    private var ownTexture: SurfaceTexture? = null
 
     private var camera: Camera? = null
     private var codec: MediaCodec? = null
@@ -138,12 +142,26 @@ class Camera1RtpStreamer(
         }
         c.parameters = params
 
-        val tex = previewTexture ?: throw IllegalStateException("兼容版需要预览 Surface")
+        // 用自己的 SurfaceTexture 并持续 updateTexImage，避免依赖 TextureView：
+        // 熄屏/后台时 TextureView 的 Surface 会被销毁，Camera1 预览会停。
+        val tex = SurfaceTexture(0)
+        ownTexture = tex
         tex.setDefaultBufferSize(width, height)
+        val frameListener = SurfaceTexture.OnFrameAvailableListener {
+            try {
+                tex.updateTexImage()
+            } catch (_: Exception) {
+            }
+        }
+        if (Build.VERSION.SDK_INT >= 21) {
+            tex.setOnFrameAvailableListener(frameListener, drainHandler)
+        } else {
+            // API 19 只有单参数版本；SurfaceTexture 在相机线程创建，回调也在该 Looper。
+            tex.setOnFrameAvailableListener(frameListener)
+        }
         try {
             c.setPreviewTexture(tex)
         } catch (e: Exception) {
-            // 少数 4.4 ROM 不接受 TextureView 的 SurfaceTexture，退回无显示预览
             Log.w(TAG, "setPreviewTexture failed, trying null display: ${e.message}")
             try {
                 c.setPreviewDisplay(null)
@@ -410,6 +428,11 @@ class Camera1RtpStreamer(
         } catch (_: Exception) {
         }
         camera = null
+        try {
+            ownTexture?.release()
+        } catch (_: Exception) {
+        }
+        ownTexture = null
 
         try {
             encoderThread?.join(800)
@@ -431,6 +454,8 @@ class Camera1RtpStreamer(
         try {
             camHandler.removeCallbacksAndMessages(null)
             cameraThread.quitSafely()
+            drainHandler.removeCallbacksAndMessages(null)
+            drainThread.quitSafely()
         } catch (_: Exception) {
         }
     }

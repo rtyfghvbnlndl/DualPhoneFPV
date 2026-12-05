@@ -155,9 +155,9 @@ class MainActivity : Activity() {
         val preview = findViewById<TextureView>(R.id.preview)
         val qualityGroup = findViewById<android.widget.RadioGroup>(R.id.rgQuality)
         qualityGroup.setOnCheckedChangeListener { _, _ ->
-            preview.visibility = if (compatCamera || rbUltra.isChecked) View.VISIBLE else View.GONE
+            preview.visibility = if (rbUltra.isChecked) View.VISIBLE else View.GONE
         }
-        preview.visibility = if (compatCamera || rbUltra.isChecked) View.VISIBLE else View.GONE
+        preview.visibility = if (rbUltra.isChecked) View.VISIBLE else View.GONE
         preview.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
                 st.setDefaultBufferSize(720, 480)
@@ -469,7 +469,7 @@ class MainActivity : Activity() {
             rb1080.isChecked -> 1920L * 1080
             else -> 1280L * 720
         }
-        if ((compatCamera || rbUltra.isChecked) && previewTexture == null && previewWaitCount < 10) {
+        if (rbUltra.isChecked && previewTexture == null && previewWaitCount < 10) {
             previewWaitCount++
             tvStatus.text = "等待预览就绪…"
             tvStatus.postDelayed({ startStream() }, 300)

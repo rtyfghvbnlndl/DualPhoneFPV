@@ -189,6 +189,7 @@ keyPassword=...
   避免 `startForegroundService()` 5 秒内未 `startForeground()` 被系统杀进程；
 - Android 14 声明 `camera|location` 类型，配合 `PARTIAL_WAKE_LOCK` 与 WiFi 高性能锁，
   按电源键熄屏后图传/遥测继续；
+- 兼容版 Camera1 使用独立的 SurfaceTexture 消费线程，不依赖 TextureView，熄屏也能继续；
 - 通知上的「停止推流」可直接结束；
 - 实测（测试机熄屏 12 秒）：控制端仍为 31fps / 4.1Mbps，`cam→enc 86ms`，无断流。
 
