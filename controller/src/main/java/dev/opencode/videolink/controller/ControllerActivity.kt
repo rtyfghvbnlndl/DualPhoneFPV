@@ -755,7 +755,9 @@ class ControllerActivity : Activity(), SurfaceHolder.Callback {
                 }
                 abrEvaluate(fps, loss)
             }
-        })
+        }, queueFrames = intent?.getIntExtra("queue_frames", 1) ?: 1,
+            debugDecodeDelayMs = intent?.getIntExtra("decode_delay", 0) ?: 0
+        )
         v.width = w
         v.height = h
         viewer = v

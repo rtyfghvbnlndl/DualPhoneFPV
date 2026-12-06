@@ -25,7 +25,9 @@ class RtpViewer(
     private val surface: Surface,
     private val onState: (String) -> Unit,
     private val onSize: (Int, Int) -> Unit,
-    private val onStats: (fps: Int, kbps: Int, lossPct: Float, queue: Int) -> Unit
+    private val onStats: (fps: Int, kbps: Int, lossPct: Float, queue: Int) -> Unit,
+    queueFrames: Int = 1,
+    private val debugDecodeDelayMs: Int = 0
 ) {
     private val tag = "VideoLinkCtl"
     private val ui = Handler(Looper.getMainLooper())
@@ -33,8 +35,8 @@ class RtpViewer(
     @Volatile
     private var running = true
     private var socket: DatagramSocket? = null
-    // 只保留最新一帧：队列越深，主观延迟越大；解码跟不上时丢旧帧。
-    private val aus = LinkedBlockingQueue<AccessUnit>(1)
+    // 默认只保留最新一帧；调试时可用 queue_frames 放大队列做对照测试。
+    private val aus = LinkedBlockingQueue<AccessUnit>(queueFrames.coerceIn(1, 4))
 
     private data class AccessUnit(val data: ByteArray, val rtpTs: Long)
     private var latencyCounter = 0L
@@ -322,6 +324,12 @@ class RtpViewer(
                 }
                 input.put(au.data)
                 codec.queueInputBuffer(idx, 0, au.data.size, System.nanoTime() / 1000, 0)
+                if (debugDecodeDelayMs > 0) {
+                    try {
+                        Thread.sleep(debugDecodeDelayMs.toLong())
+                    } catch (_: InterruptedException) {
+                    }
+                }
                 drain(codec, au.rtpTs)
             } catch (e: Exception) {
                 Log.w(tag, "feed failed: ${e.message}")
