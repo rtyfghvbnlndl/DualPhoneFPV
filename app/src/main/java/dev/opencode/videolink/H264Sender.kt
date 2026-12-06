@@ -21,9 +21,19 @@ class H264Sender(host: String, private val port: Int, private val tcp: Boolean) 
     }
 
     private val address: InetAddress = InetAddress.getByName(host)
-    private val udp: DatagramSocket? = if (!tcp) DatagramSocket().apply { sendBufferSize = 1 shl 20 } else null
+    private val udp: DatagramSocket? = if (!tcp) DatagramSocket().apply {
+        sendBufferSize = 1 shl 20
+        try {
+            trafficClass = 0x10 // IPTOS_LOWDELAY
+        } catch (_: Exception) {
+        }
+    } else null
     private val tcpSocket: Socket? = if (tcp) Socket().apply {
         tcpNoDelay = true
+        try {
+            trafficClass = 0x10
+        } catch (_: Exception) {
+        }
         connect(InetSocketAddress(address, port), 3000)
         sendBufferSize = 1 shl 20
     } else null

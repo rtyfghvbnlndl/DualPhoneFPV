@@ -13,6 +13,7 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.nio.ByteBuffer
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 
 /**
  * 接收 VideoLink 的 RTP/H.264（payload 96），MediaCodec 硬解，Surface 直接显示。
@@ -31,7 +32,8 @@ class RtpViewer(
     @Volatile
     private var running = true
     private var socket: DatagramSocket? = null
-    private val aus = LinkedBlockingQueue<ByteArray>(4)
+    // 只保留最新一帧：队列越深，主观延迟越大；解码跟不上时丢旧帧。
+    private val aus = LinkedBlockingQueue<ByteArray>(1)
 
     private var sps: ByteArray? = null
     private var pps: ByteArray? = null
@@ -156,8 +158,11 @@ class RtpViewer(
                     val key = nals.any { (it[0].toInt() and 0x1F) == 5 }
                     val au = joinAnnexB(nals)
                     maybeRecord(au, key)
-                    while (aus.size >= 3) aus.poll()
-                    aus.offer(au)
+                    // 队列满时丢掉最旧一帧，永远优先显示最新画面。
+                    if (!aus.offer(au)) {
+                        aus.poll()
+                        aus.offer(au)
+                    }
                     auSince++
                     nals.clear()
                     fu = null
@@ -276,11 +281,12 @@ class RtpViewer(
 
     private fun decodeLoop() {
         while (running) {
-            val au = aus.poll()
-            if (au == null) {
-                Thread.sleep(5)
-                continue
+            val au = try {
+                aus.poll(5, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                null
             }
+            if (au == null) continue
             if (!ensureDecoder()) {
                 Thread.sleep(50)
                 continue
@@ -310,10 +316,11 @@ class RtpViewer(
 
     private fun drain(codec: MediaCodec) {
         val info = MediaCodec.BufferInfo()
+        val pending = ArrayList<Int>(4)
         while (true) {
             val out = codec.dequeueOutputBuffer(info, 0)
             when {
-                out == MediaCodec.INFO_TRY_AGAIN_LATER -> return
+                out == MediaCodec.INFO_TRY_AGAIN_LATER -> break
                 out == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                     try {
                         val f = codec.outputFormat
@@ -328,8 +335,15 @@ class RtpViewer(
                     }
                     continue
                 }
-                out >= 0 -> codec.releaseOutputBuffer(out, true)
-                else -> return
+                out >= 0 -> pending.add(out)
+                else -> break
+            }
+        }
+        // 一次解码出多帧时只显示最新一帧，避免 Surface 队列再积压。
+        for (i in pending.indices) {
+            try {
+                codec.releaseOutputBuffer(pending[i], i == pending.lastIndex)
+            } catch (_: Exception) {
             }
         }
     }

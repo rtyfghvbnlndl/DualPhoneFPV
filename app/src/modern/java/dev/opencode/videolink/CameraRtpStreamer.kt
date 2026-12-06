@@ -232,9 +232,13 @@ class CameraRtpStreamer(
         }
         if (lowLatency) {
             format.setInteger(MediaFormat.KEY_PRIORITY, 0)
+            if (Build.VERSION.SDK_INT >= 23) {
+                // 告诉编码器实时运行速率，避免按默认 30fps 之外的保守策略加深缓冲。
+                format.setInteger(MediaFormat.KEY_OPERATING_RATE, fps)
+            }
             // Qualcomm vendor low-latency hints; ignored by encoders that don't know them.
             format.setInteger("vendor.qti-ext-enc-low-latency.enable", 1)
-            format.setInteger("vendor.qti-ext-enc-low-latency.framesize", 6)
+            format.setInteger("vendor.qti-ext-enc-low-latency.framesize", 2)
         }
         return format
     }
