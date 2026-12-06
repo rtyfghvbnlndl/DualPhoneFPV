@@ -268,6 +268,13 @@ class RtpViewer(
                 fmt.setByteBuffer("csd-0", ByteBuffer.wrap(byteArrayOf(0, 0, 0, 1) + s))
                 fmt.setByteBuffer("csd-1", ByteBuffer.wrap(byteArrayOf(0, 0, 0, 1) + p))
             }
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                // API 30+ 解码器低延迟模式；不支持的解码器会忽略。
+                try {
+                    fmt.setInteger("low-latency", 1)
+                } catch (_: Exception) {
+                }
+            }
             val d = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
             d.configure(fmt, surface, null, 0)
             d.start()
