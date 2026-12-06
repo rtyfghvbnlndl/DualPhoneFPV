@@ -6,6 +6,7 @@ import android.media.MediaMuxer
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.view.Choreographer
 import android.view.Surface
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -33,7 +34,10 @@ class RtpViewer(
     private var running = true
     private var socket: DatagramSocket? = null
     // 只保留最新一帧：队列越深，主观延迟越大；解码跟不上时丢旧帧。
-    private val aus = LinkedBlockingQueue<ByteArray>(1)
+    private val aus = LinkedBlockingQueue<AccessUnit>(1)
+
+    private data class AccessUnit(val data: ByteArray, val rtpTs: Long)
+    private var latencyCounter = 0L
 
     private var sps: ByteArray? = null
     private var pps: ByteArray? = null
@@ -156,8 +160,12 @@ class RtpViewer(
                 if (marker && nals.isNotEmpty()) {
                     captureConfig(nals)
                     val key = nals.any { (it[0].toInt() and 0x1F) == 5 }
-                    val au = joinAnnexB(nals)
-                    maybeRecord(au, key)
+                    val rtpTs = ((buf[4].toLong() and 0xFF) shl 24) or
+                        ((buf[5].toLong() and 0xFF) shl 16) or
+                        ((buf[6].toLong() and 0xFF) shl 8) or
+                        (buf[7].toLong() and 0xFF)
+                    val au = AccessUnit(joinAnnexB(nals), rtpTs)
+                    maybeRecord(au.data, key)
                     // 队列满时丢掉最旧一帧，永远优先显示最新画面。
                     if (!aus.offer(au)) {
                         aus.poll()
@@ -308,20 +316,20 @@ class RtpViewer(
                     continue
                 }
                 input.clear()
-                if (input.remaining() < au.size) {
+                if (input.remaining() < au.data.size) {
                     codec.queueInputBuffer(idx, 0, 0, 0, 0)
                     continue
                 }
-                input.put(au)
-                codec.queueInputBuffer(idx, 0, au.size, System.nanoTime() / 1000, 0)
-                drain(codec)
+                input.put(au.data)
+                codec.queueInputBuffer(idx, 0, au.data.size, System.nanoTime() / 1000, 0)
+                drain(codec, au.rtpTs)
             } catch (e: Exception) {
                 Log.w(tag, "feed failed: ${e.message}")
             }
         }
     }
 
-    private fun drain(codec: MediaCodec) {
+    private fun drain(codec: MediaCodec, rtpTs: Long) {
         val info = MediaCodec.BufferInfo()
         val pending = ArrayList<Int>(4)
         while (true) {
@@ -351,6 +359,27 @@ class RtpViewer(
             try {
                 codec.releaseOutputBuffer(pending[i], i == pending.lastIndex)
             } catch (_: Exception) {
+            }
+        }
+        if (BuildConfig.DEBUG && pending.isNotEmpty()) {
+            // 同机调试：源端和接收端共享 System.nanoTime 时基，RTP 90kHz 可直接还原管线延迟。
+            val nowRtp = (System.nanoTime() / 1000L * 9L / 100L) and 0xFFFFFFFFL
+            val diff = (nowRtp - rtpTs) and 0xFFFFFFFFL
+            if (diff in 0L..(90L * 2000L)) {
+                latencyCounter++
+                if (latencyCounter % 30L == 0L) {
+                    Log.i(tag, "e2e=${diff / 90}ms q=${aus.size}")
+                    val sampleTs = rtpTs
+                    ui.post {
+                        Choreographer.getInstance().postFrameCallback {
+                            val shownRtp = (System.nanoTime() / 1000L * 9L / 100L) and 0xFFFFFFFFL
+                            val shownDiff = (shownRtp - sampleTs) and 0xFFFFFFFFL
+                            if (shownDiff in 0L..(90L * 2000L)) {
+                                Log.i(tag, "e2e_display=${shownDiff / 90}ms")
+                            }
+                        }
+                    }
+                }
             }
         }
     }

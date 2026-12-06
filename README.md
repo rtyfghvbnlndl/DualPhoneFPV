@@ -231,10 +231,28 @@ MIUI 如仍杀后台，可在系统设置中把 VideoLink 设为「无限制/允
 ```
 cam→enc 84–88ms，30fps，LOST 0.0%
 同机控制端：30fps / 4.0–4.1Mbps / 0.0% loss（队列=1 帧）
+RTP 时间戳复测：解码完成 95–111ms，VSync 后 100–132ms，队列 q=0
 ```
 
 把源端分辨率降到 640x480 后 `cam→enc` 仍为 83–87ms，说明主要延迟在相机 HAL/编码器
 固定管线，继续降分辨率不会明显降低延迟；保持 720p 更划算。
+
+同机复测中队列一直是 0：这台机器解码跟得上 30fps，所以 3→1 帧在当前负载下没有可测差异；
+它的价值是把网络抖动/解码变慢时的最坏排队封顶在 1 帧，而不是当前的主要瓶颈。
+
+只读相机探测结果（未改系统）：
+
+```
+high-speed 1280x720 / 1920x1080 ranges=[30,240], [240,240]（无固定 60fps 档）
+CameraCharacteristics 未暴露 vendor key
+HAL 字符串含 org.codeaurora.qcamera3.additional_hfr_video_sizes
+          org.quic.camera2.customhfrfps.info / CustomHFRFpsTable
+camxoverridesettings.txt 无低延迟/队列深度项
+编码器 OMX.qcom.video.encoder.avc 720p 实测 83–184fps，不是瓶颈
+```
+
+结论：没有可直接调用的 60fps/低延迟 vendor tag；厂商 HFR 入口只存在于 HAL 私有 vendor tag，
+要使用它需要 hidden API/vendor-tag 注入或改 CamX HAL，属于高风险实验。
 
 ## 关于 60fps
 

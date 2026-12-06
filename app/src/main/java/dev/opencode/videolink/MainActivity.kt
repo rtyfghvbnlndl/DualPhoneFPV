@@ -125,6 +125,10 @@ class MainActivity : Activity() {
         tvStatus = findViewById(R.id.tvStatus)
         tvGps = findViewById(R.id.tvGps)
         tvPair = findViewById(R.id.tvPair)
+        if (intent?.getBooleanExtra("probe", false) == true) {
+            CameraProbe.dump(this)
+            tvStatus.text = "相机 probe 已写入 logcat（VideoLinkProbe）"
+        }
 
         // 启动即定位：不再等开始推流才请求 GPS
         PhoneLocation.init(this)
