@@ -56,6 +56,33 @@ sudo journalctl -u videolink-pi -f
 > 拉起两个 ustreamer）会和本服务抢 `/dev/video0`，安装时请一并停掉：
 > `sudo systemctl disable --now run.service`
 
+### Orange Pi Zero Plus2（H5 + OV5640，`--profile orangepi`）
+
+```bash
+cd pi/
+./install-opi.sh        # 装依赖 + /opt/videolink-pi + videolink-opi.service
+```
+
+装完直接以**无人机模式**注册（`--mode drone`），服务名是 `videolink-opi`：
+
+```bash
+sudo systemctl status videolink-opi
+sudo journalctl -u videolink-opi -f
+```
+
+这个板子的限制（都已在 profile 里处理）：
+
+| 项目 | 说明 |
+|---|---|
+| 编码 | H5 **没有硬件 H.264 编码器**，用 libx264 ultrafast 软编（4×A53 @1GHz） |
+| 480p（640x480） | 实测 30fps 采集、**约 27fps 编码**，1.5Mbps，CPU 约 1.3 核 |
+| 720p（1280x720） | 只有 **约 12fps**，所以档位帧率写 12；要清晰度不要流畅度时选它 |
+| 360p/540p/1080p | sensor 没有这些模式（854x480、960x540 会 EINVAL），profile 里已去掉 |
+| sensor 格式 | 启动前必须用 `media-ctl` 把 OV5640 设成 `UYVY8_2X8/WxH`，否则 STREAMON 报 Broken pipe |
+
+> 想换回树莓派那套档位，用 `--profile default` 启动即可。
+
+
 ## 无头配网（树莓派没有屏幕键盘）
 
 首次烧好系统、还没配网时，树莓派会自动开一个开放热点 `VideoLink-Pi`（10.42.0.1）：
@@ -116,10 +143,17 @@ sudo rm -f /var/lib/videolink-pi/paired
 
 | 值 | 说明 |
 |---|---|
-| `auto`（默认） | 有 CSI 摄像头用 CSI；否则找 UVC 采集卡（`/dev/videoN`）；都没有用测试图 |
+| `auto`（默认） | 有 CSI 摄像头用 CSI；否则找 UVC 采集卡（`/dev/videoN`）；再否则找 sun6i/rockchip CSI；都没有用测试图 |
 | `csi` | `rpicam-vid --codec h264`，V4L2 硬件编码，CPU 占用最低 |
 | `uvc:/dev/video2` | HDMI 采集卡走 ffmpeg，先 `h264_v4l2m2m` 硬编，失败自动回退 libx264 |
+| `v4l2:/dev/video0` | 通用 V4L2/CSI（Orange Pi、Rockchip 等），ffmpeg + libx264 软编 |
 | `test` | `testsrc2` 测试图，无摄像头也能联调协议 |
+
+`v4l2:` 的输入格式用 `--input-format` 指定（`uyvy422` / `mjpeg` / `nv12`），
+sensor 的尺寸/格式用 `--media-fmt UYVY8_2X8` 在启动前通过 `media-ctl` 设置。
+
+> 软编管线里有个不能省的 `copy` 滤镜：全志 `sun6i_csi` 给的 buffer 行对齐特殊，
+> 直接喂 swscale 会从 30fps 掉到 8fps；`copy,format=yuv420p` 之后 480p 能跑满。
 
 ```bash
 python3 videolink_pi.py --list-sources      # 打印自动探测结果
@@ -197,6 +231,19 @@ ffplay -fflags nobuffer -flags low_delay -probesize 32 -analyzeduration 0 \
   关掉后稳定 30 fps（`rpicam-vid` 42% 单核、python 16%、60.7 °C）。
 - 连续 60 秒 1080p：编码器重启 0 次、`frame gap` 0 次。
 
+### Orange Pi Zero Plus2 + OV5640（`--profile orangepi`）
+
+| 画质 | 采集 | 实际编码输出 | 备注 |
+|---|---|---|---|
+| 480p（640x480） | 30 fps UYVY | **27–28 fps / 1.5 Mbps** | 默认档位，CPU 约 1.3 核、温度 ~57°C |
+| 720p（1280x720） | 30 fps UYVY | **11–12 fps / 3 Mbps** | 细节多但明显不流畅 |
+
+- 采集端 30fps 是 OV5640 固定模式，`-framerate 25` 这类请求驱动会忽略；
+- 一帧会被 x264 的 sliced-threads 拆成 4 个 slice，打包器按 `first_mb_in_slice`
+  合并，实测 30fps 输入对应 27–28 个 RTP 访问单元，不会重复计数；
+- 连续 30 秒 480p：无编码器重启、无 `frame gap`。
+
+
 ## 控制端 ABR 在树莓派上的行为
 
 树莓派改码率只能重启 `rpicam-vid`，相机重新初始化约 **2.5 秒**，所以：
@@ -230,6 +277,14 @@ ffplay -fflags nobuffer -flags low_delay -probesize 32 -analyzeduration 0 \
   `python3 videolink_pi.py --reset-pairing` 换新码后控制端要重新填。
 - **PWM 不动**：`systemctl status pigpiod videolink-pi-pwm`；GPIO12/13 同时是 I2S 引脚，
   接了 I2S 音频会冲突，可换 `--esc-gpio 18 --servo-gpio 19`。
+- **Orange Pi 上 `VIDIOC_STREAMON: Broken pipe`**：sensor 还停在上次的模式
+  （比如测试时设过 JPEG 或 720p）。服务启动时本来会用 `media-ctl` 重设，
+  手动跑的话先执行：
+  `sudo media-ctl -d /dev/media0 --set-v4l2 '"ov5640 0-003c":0[fmt:UYVY8_2X8/640x480]'`。
+- **Orange Pi 画面只有 10–12fps**：说明选的是 720p。H5 没有硬件编码器，
+  720p 软编就是 12fps 左右；要流畅请用 480p（640x480，约 27fps）。
+- **Orange Pi 上 `ffmpeg` 报 baseline profile 错误**：输入是 4:2:2（UYVY），
+  必须先 `format=yuv420p`；本程序的 `v4l2:` 管线已经带了。
 
 ## 和手机端的差异
 

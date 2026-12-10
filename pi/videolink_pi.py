@@ -58,6 +58,46 @@ BITRATE_CHOICES = [1_200_000, 1_500_000, 2_000_000, 2_500_000, 3_000_000,
                    4_000_000, 6_000_000, 8_000_000, 10_000_000]
 BPS_MIN, BPS_MAX = 200_000, 20_000_000
 
+# 设备档位：不同板子的编码能力差别很大，用 --profile 切换。
+#   orangepi: Orange Pi Zero Plus2（全志 H5）+ OV5640 CSI 摄像头
+#     * H5 没有硬件 H.264 编码器，只能 libx264 软编（4×A53 @1GHz）
+#     * OV5640 只支持 640x480 / 1280x720 / 1920x1080 等固定尺寸，
+#       854x480、960x540 这类尺寸 sensor 会直接 EINVAL
+#     * 实测 640x480 采集稳定 30fps（编码约 27fps）；1280x720 只有 ~12fps
+PROFILES = {
+    "default": {},
+    "orangepi": {
+        "sizes": {"720p": (1280, 720, 12),
+                  "480p": (640, 480, 30)},
+        "bps": {"720p": 3_000_000, "480p": 1_500_000},
+        "bitrates": [800_000, 1_000_000, 1_500_000, 2_000_000, 2_500_000, 3_000_000],
+        "source": "v4l2:/dev/video0",
+        "input_format": "uyvy422",
+        "media_fmt": "UYVY8_2X8",
+        "default_quality": "480p",
+    },
+}
+PROFILE = {}
+
+
+def apply_profile(name: str):
+    """把 profile 合并进全局档位表（必须在解析 --quality 之前调用）。"""
+    global PROFILE, SIZES, DEFAULT_BPS, BITRATE_CHOICES
+    p = PROFILES.get(name or "default", {})
+    PROFILE = dict(p)
+    if p.get("sizes"):
+        SIZES = dict(p["sizes"])
+    if p.get("bps"):
+        DEFAULT_BPS = dict(p["bps"])
+    if p.get("bitrates"):
+        BITRATE_CHOICES = list(p["bitrates"])
+
+
+def capture_size(quality: str):
+    """该档位实际的采集尺寸（sensor 模式），默认与输出尺寸相同。"""
+    w, h, _ = SIZES[quality]
+    return PROFILE.get("capture", {}).get(quality, (w, h))
+
 
 # --------------------------------------------------------------------------- #
 # 配对码 / HMAC
@@ -142,12 +182,40 @@ class AnnexBParser:
         return out
 
 
+def first_mb_in_slice(nal: bytes) -> int:
+    """读 slice header 的 ue(v) first_mb_in_slice；解析失败时按 0 处理。"""
+    if len(nal) < 2:
+        return 0
+    data = nal[1:]
+    total = len(data) * 8
+    pos = 0
+
+    def bit():
+        nonlocal pos
+        if pos >= total:
+            return 0
+        v = (data[pos >> 3] >> (7 - (pos & 7))) & 1
+        pos += 1
+        return v
+
+    zeros = 0
+    while zeros < 32 and bit() == 0:
+        zeros += 1
+    if zeros >= 32:
+        return 0
+    val = 0
+    for _ in range(zeros):
+        val = (val << 1) | bit()
+    return (1 << zeros) - 1 + val
+
+
 class AuBuilder:
     """
     把 NAL 合成一个「访问单元」（= 一帧）。
 
-    VCL NAL（1..5）出现时说明上一帧已经收完；调用方拿到上一帧后立即发 RTP，
-    本帧仍在缓冲里等下一次 VCL 或空闲超时，所以多 slice 的一帧也不会被拆散。
+    x264 的 sliced-threads（-tune zerolatency 默认开）会把一帧切成多个
+    slice，每个 slice 都是 VCL NAL。所以不能「见到 VCL 就换帧」，要看
+    slice header 里的 first_mb_in_slice：只有它为 0 才是新的一帧。
     """
 
     def __init__(self):
@@ -164,7 +232,16 @@ class AuBuilder:
             self.pps = nal
 
         done = None
-        if t in (1, 2, 3, 4, 5):
+        if t in (7, 8):
+            if self.has_vcl:              # SPS/PPS 属于下一帧，先收尾上一帧
+                done = self._take()
+        elif t in (1, 5):
+            # 一帧的第一片 first_mb_in_slice == 0，其余片是同一帧的续片
+            new_pic = first_mb_in_slice(nal) == 0
+            if new_pic and self.has_vcl:
+                done = self._take()
+            self.has_vcl = True
+        elif t in (2, 3, 4):              # 分区 NAL，保守按新帧处理
             if self.has_vcl:
                 done = self._take()
             self.has_vcl = True
@@ -208,14 +285,18 @@ class RtpSender:
         self.ssrc = random.getrandbits(32)
         self.seq = random.getrandbits(16)
         self.ts = random.getrandbits(32)
-        self.step = max(1, int(90000 / max(1, fps)))
+        # 用墙钟推进 RTP 时间戳：软编掉帧时（Orange Pi 720p 只有 ~12fps）
+        # 按帧数累加会让播放端误以为还是 30fps，延迟越积越多。
+        self.t_last = time.monotonic()
         self.frames = 0
         self.bytes = 0
 
     def send_au(self, nals):
         if not nals:
             return
-        self.ts = (self.ts + self.step) & 0xFFFFFFFF
+        now = time.monotonic()
+        self.ts = (self.ts + max(1, int((now - self.t_last) * 90000))) & 0xFFFFFFFF
+        self.t_last = now
         last = len(nals) - 1
         for idx, nal in enumerate(nals):
             self._send_nal(nal, idx == last)
@@ -261,8 +342,45 @@ class RtpSender:
 # 编码管线
 # --------------------------------------------------------------------------- #
 
+def find_sensor_entity(media_dev: str) -> str:
+    """在 media 拓扑里找 sensor 子设备名（ov5640 0-003c 之类）。"""
+    try:
+        out = subprocess.run(["media-ctl", "-d", media_dev, "-p"],
+                             capture_output=True, text=True, timeout=10).stdout
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return ""
+    name = ""
+    for line in out.splitlines():
+        m = re.match(r"- entity \d+: (.+?) \(", line)
+        if m:
+            name = m.group(1)
+        elif "subtype Sensor" in line and name:
+            return name
+    return ""
+
+
+def set_sensor_format(media_dev: str, media_fmt: str, w: int, h: int):
+    """
+    OV5640 这类 sensor 的尺寸/像素格式必须显式设。
+
+    不设的话，上一次留下的模式（比如 JPEG 或 1280x720）会让 ffmpeg
+    在 VIDIOC_STREAMON 时直接 EINVAL/Broken pipe。
+    """
+    entity = find_sensor_entity(media_dev)
+    if not entity:
+        return
+    spec = f'"{entity}":0[fmt:{media_fmt}/{w}x{h}]'
+    try:
+        p = subprocess.run(["media-ctl", "-d", media_dev, "--set-v4l2", spec],
+                           capture_output=True, text=True, timeout=10)
+        if p.returncode != 0:
+            LOG.debug("media-ctl %s failed: %s", spec, (p.stderr or "").strip())
+    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+        LOG.debug("media-ctl unavailable: %s", exc)
+
+
 def build_command(source: str, quality: str, bps: int, fps: int, sw_uvc: bool,
-                  denoise: str = "cdn_off"):
+                  denoise: str = "cdn_off", input_format: str = "mjpeg"):
     w, h, default_fps = SIZES[quality]
     fps = fps or default_fps
 
@@ -276,6 +394,27 @@ def build_command(source: str, quality: str, bps: int, fps: int, sw_uvc: bool,
             "--denoise", denoise,
             "--flush", "-o", "-",
         ]
+
+    if source.startswith("v4l2:"):
+        # 通用 V4L2（CSI / USB 采集卡，软件编码）。
+        # copy 滤镜不能省：sun6i_csi 给的 buffer 行对齐特殊，直接喂 swscale
+        # 会掉到 8fps；copy 一次让 ffmpeg 自己分配对齐的内存后就能跑满。
+        dev = source.split(":", 1)[1]
+        cap_w, cap_h = capture_size(quality)
+        vf = "copy"
+        if (cap_w, cap_h) != (w, h):
+            vf += f",scale={w}:{h}"
+        vf += ",format=yuv420p"
+        return ["ffmpeg", "-hide_banner", "-loglevel", "error",
+                "-fflags", "nobuffer", "-flags", "low_delay",
+                "-f", "v4l2", "-input_format", input_format,
+                "-video_size", f"{cap_w}x{cap_h}", "-framerate", str(fps), "-i", dev,
+                "-vf", vf,
+                "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+                "-profile:v", "baseline", "-g", str(max(1, fps)),
+                "-b:v", str(bps), "-maxrate", str(int(bps * 1.2)),
+                "-bufsize", str(bps),
+                "-flush_packets", "1", "-f", "h264", "pipe:1"]
 
     if source.startswith("uvc:"):
         dev = source.split(":", 1)[1]
@@ -299,7 +438,7 @@ def build_command(source: str, quality: str, bps: int, fps: int, sw_uvc: bool,
 
 
 def detect_source() -> str:
-    """csi / uvc:/dev/videoN / test 的自动探测。"""
+    """csi / uvc:/dev/videoN / v4l2:/dev/videoN / test 的自动探测。"""
     try:
         out = subprocess.run(["rpicam-hello", "--list-cameras"],
                              capture_output=True, text=True, timeout=15)
@@ -317,6 +456,20 @@ def detect_source() -> str:
                 return "uvc:" + dev
     except (FileNotFoundError, subprocess.TimeoutExpired):
         pass
+
+    # 通用 CSI（Allwinner sun6i、Rockchip 等）：不是 uvcvideo，
+    # 但同样能出 UYVY/MJPEG，用 ffmpeg 软编。
+    try:
+        out = subprocess.run(["v4l2-ctl", "--list-devices"],
+                             capture_output=True, text=True, timeout=10)
+        for block in (out.stdout or "").split("\n\n"):
+            low = block.lower()
+            if ("csi" in low or "sun6i" in low) and "/dev/video" in block:
+                m = re.search(r"(/dev/video\d+)", block)
+                if m:
+                    return "v4l2:" + m.group(1)
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        pass
     return "test"
 
 
@@ -326,13 +479,18 @@ def detect_source() -> str:
 
 class Streamer:
     def __init__(self, source: str, quality: str, fps: int, bps: int,
-                 live_bitrate: str = "down", denoise: str = "cdn_off"):
+                 live_bitrate: str = "down", denoise: str = "cdn_off",
+                 input_format: str = "mjpeg", media_dev: str = "/dev/media0",
+                 media_fmt: str = ""):
         self.source = source
         self.live_bitrate = live_bitrate
         self.cfg_denoise = denoise
         self.quality = quality if quality in SIZES else "720p"
         self.fps = fps
         self.bps = bps or DEFAULT_BPS[self.quality]
+        self.input_format = input_format or "mjpeg"
+        self.media_dev = media_dev
+        self.media_fmt = media_fmt
         self.host = None
         self.port = 5000
         self.tcp = False
@@ -452,7 +610,11 @@ class Streamer:
                 self._close_tcp()
 
     def _pump(self, host, port, tcp, quality, bps, source):
-        cmd = build_command(source, quality, bps, self.fps, self.sw_uvc, self.cfg_denoise)
+        if source.startswith("v4l2:") and self.media_fmt:
+            cap_w, cap_h = capture_size(quality)
+            set_sensor_format(self.media_dev, self.media_fmt, cap_w, cap_h)
+        cmd = build_command(source, quality, bps, self.fps, self.sw_uvc,
+                            self.cfg_denoise, self.input_format)
         LOG.info("encoder: %s", " ".join(cmd))
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -481,8 +643,10 @@ class Streamer:
         try:
             fd = proc.stdout.fileno()
             while not self._stop.is_set() and not self._wake.is_set():
-                # 有半帧在等下一帧时缩短超时，最多多 2ms 延迟
-                timeout = 0.002 if aub.has_vcl else 0.2
+                # 一帧可能由多个 slice 组成（x264 sliced-threads）。
+                # 正常情况由「下一帧的第一片」收尾；只有流真的停了才靠超时兜底，
+                # 所以超时给大一点（200ms），避免编码慢时把一帧拆成两帧。
+                timeout = 0.2
                 ready, _, _ = select.select([fd], [], [], timeout)
                 if not ready:
                     if aub.has_vcl:
@@ -782,7 +946,10 @@ class App:
         self.pairing = PairingStore(Path(cfg.state_dir) / "pairing")
         self.source = cfg.source if cfg.source != "auto" else detect_source()
         self.streamer = Streamer(self.source, cfg.quality, cfg.fps, cfg.bitrate,
-                                 cfg.live_bitrate, cfg.denoise)
+                                 cfg.live_bitrate, cfg.denoise,
+                                 cfg.input_format or PROFILE.get("input_format", "mjpeg"),
+                                 cfg.media_dev,
+                                 cfg.media_fmt or PROFILE.get("media_fmt", ""))
         self.telemetry = Telemetry(self.streamer, self.mode)
         self.control = ControlServer(self, cfg.ctrl_port)
         self._cmd_sock = None
@@ -962,11 +1129,27 @@ class App:
 # --------------------------------------------------------------------------- #
 
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    # 先看 --profile，再把档位表定下来，后面的 --quality choices 才正确
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--profile", default="default")
+    known, _ = pre.parse_known_args(argv)
+    apply_profile(known.profile)
+
     ap = argparse.ArgumentParser(
-        description="VideoLink 树莓派被控端（RTP/H.264 + 配对控制 + 遥测）")
+        description="VideoLink 被控端（RTP/H.264 + 配对控制 + 遥测）")
+    ap.add_argument("--profile", default=known.profile, choices=list(PROFILES),
+                    help="设备档位：default=树莓派, orangepi=Orange Pi Zero Plus2")
     ap.add_argument("--source", default="auto",
-                    help="auto | csi | uvc:/dev/video2 | test")
-    ap.add_argument("--quality", default="720p", choices=list(SIZES))
+                    help="auto | csi | uvc:/dev/video2 | v4l2:/dev/video0 | test")
+    ap.add_argument("--input-format", default="",
+                    help="V4L2 输入像素格式（uyvy422 / mjpeg / nv12），默认按 profile")
+    ap.add_argument("--media-dev", default="/dev/media0",
+                    help="media 设备节点，用于在启动前设置 sensor 尺寸/格式")
+    ap.add_argument("--media-fmt", default="",
+                    help="sensor mbus 格式（如 UYVY8_2X8），默认按 profile")
+    ap.add_argument("--quality", default=PROFILE.get("default_quality", "720p"),
+                    choices=list(SIZES))
     ap.add_argument("--fps", type=int, default=0, help="0 = 用档位默认帧率")
     ap.add_argument("--bitrate", type=int, default=0, help="0 = 用档位默认码率")
     ap.add_argument("--ctrl-port", type=int, default=5001)
@@ -990,6 +1173,9 @@ def main(argv=None):
     ap.add_argument("--list-sources", action="store_true")
     ap.add_argument("-v", "--verbose", action="store_true")
     cfg = ap.parse_args(argv)
+
+    if cfg.source == "auto" and PROFILE.get("source"):
+        cfg.source = PROFILE["source"]
 
     logging.basicConfig(
         level=logging.DEBUG if cfg.verbose else logging.INFO,
