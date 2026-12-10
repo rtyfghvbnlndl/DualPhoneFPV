@@ -1,0 +1,1016 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+VideoLink 树莓派被控端（source / "drone" 侧）。
+
+对端是 DualPhoneFPV 的 Android 控制端（dev.opencode.videolink.controller），
+本程序在树莓派上复刻手机推流端对外的那一套协议：
+
+  视频   UDP 5000   RFC 6184 RTP/H.264，PT=96，FU-A 分片，1 秒 GOP + IDR 前带 SPS/PPS
+  控制   UDP 5001   {"p":"<json>","sig":"<hmac-sha256(配对码, p)>"}，seq 去重 + 失败封禁
+  遥测   UDP 5002   每秒一条 {"type":"tele",...}，字段与手机端一致（电池/GPS 用占位）
+
+编码优先走硬件：
+  * CSI 摄像头  -> rpicam-vid --codec h264（V4L2 硬编）
+  * USB 采集卡  -> ffmpeg h264_v4l2m2m（失败自动回退 libx264）
+  * test        -> libx264 测试图（无摄像头时也能联调）
+
+只依赖 Python 3.9+ 标准库；外部依赖 rpicam-vid / ffmpeg / v4l2-ctl。
+"""
+
+import argparse
+import glob
+import hashlib
+import hmac
+import json
+import logging
+import os
+import random
+import re
+import select
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+LOG = logging.getLogger("videolink")
+
+RTP_PT = 96
+MAX_PAYLOAD = 1200          # 与手机端一致：1200 字节负载，超过则 FU-A 分片
+ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+# 画质档位 -> (宽, 高, 默认帧率)
+SIZES = {
+    "1080p": (1920, 1080, 30),
+    "720p": (1280, 720, 30),
+    "540p": (960, 540, 30),
+    "480p": (854, 480, 30),
+    "360p": (640, 360, 30),
+    "ultra": (640, 480, 30),      # 兼容旧版控制端的档位 id
+}
+# 与控制端 ABR 的 modeRange 上限对齐，避免它一直请求「升码率」而实际升不了
+DEFAULT_BPS = {"1080p": 8_000_000, "720p": 4_000_000, "540p": 2_500_000,
+               "480p": 2_000_000, "360p": 1_200_000, "ultra": 2_000_000}
+BITRATE_CHOICES = [1_200_000, 1_500_000, 2_000_000, 2_500_000, 3_000_000,
+                   4_000_000, 6_000_000, 8_000_000, 10_000_000]
+BPS_MIN, BPS_MAX = 200_000, 20_000_000
+
+
+# --------------------------------------------------------------------------- #
+# 配对码 / HMAC
+# --------------------------------------------------------------------------- #
+
+def normalize_token(raw: str) -> str:
+    return "".join(c for c in raw.upper() if c.isalnum())
+
+
+class PairingStore:
+    """8 位配对码 + HMAC-SHA256 签名，语义与 App 的 Pairing.kt 完全一致。"""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.token = self._load()
+
+    def _load(self) -> str:
+        try:
+            token = normalize_token(self.path.read_text().strip())
+        except FileNotFoundError:
+            token = ""
+        if len(token) >= 8:
+            return token[:8]
+        return self._write_new()
+
+    def _write_new(self) -> str:
+        token = "".join(random.SystemRandom().choice(ALPHABET) for _ in range(8))
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(token + "\n")
+        os.chmod(self.path, 0o600)
+        return token
+
+    def reset(self) -> str:
+        self.token = self._write_new()
+        return self.token
+
+    @property
+    def display(self) -> str:
+        t = self.token
+        return "-".join(t[i:i + 4] for i in range(0, len(t), 4))
+
+    def sign(self, payload: str) -> str:
+        mac = hmac.new(self.token.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256)
+        return mac.hexdigest()
+
+    def verify(self, payload: str, sig: str) -> bool:
+        if not sig:
+            return False
+        return hmac.compare_digest(self.sign(payload), sig.lower())
+
+
+# --------------------------------------------------------------------------- #
+# H.264 Annex-B 解析 + 访问单元组装
+# --------------------------------------------------------------------------- #
+
+class AnnexBParser:
+    """流式 Annex-B 拆分，处理 3/4 字节起始码和被切在包边界的 NAL。"""
+
+    def __init__(self):
+        self.buf = bytearray()
+
+    def feed(self, data: bytes):
+        self.buf += data
+        out = []
+        i = self.buf.find(b"\x00\x00\x01")
+        if i < 0:
+            if len(self.buf) > 1 << 20:
+                self.buf.clear()          # 长时间找不到起始码，视为垃圾
+            return out
+        if i:
+            del self.buf[:i]
+        while True:
+            j = self.buf.find(b"\x00\x00\x01", 3)
+            if j < 0:
+                break
+            nal = bytes(self.buf[3:j]).lstrip(b"\x00")
+            if nal:
+                out.append(nal)
+            del self.buf[:j]
+        if len(self.buf) > 8 << 20:
+            self.buf.clear()
+        return out
+
+
+class AuBuilder:
+    """
+    把 NAL 合成一个「访问单元」（= 一帧）。
+
+    VCL NAL（1..5）出现时说明上一帧已经收完；调用方拿到上一帧后立即发 RTP，
+    本帧仍在缓冲里等下一次 VCL 或空闲超时，所以多 slice 的一帧也不会被拆散。
+    """
+
+    def __init__(self):
+        self.nals = []
+        self.has_vcl = False
+        self.sps = None
+        self.pps = None
+
+    def push(self, nal: bytes):
+        t = nal[0] & 0x1F
+        if t == 7:
+            self.sps = nal
+        elif t == 8:
+            self.pps = nal
+
+        done = None
+        if t in (1, 2, 3, 4, 5):
+            if self.has_vcl:
+                done = self._take()
+            self.has_vcl = True
+        elif t == 9:                      # AUD 也当作上一帧的结束
+            if self.has_vcl:
+                done = self._take()
+
+        self.nals.append(nal)
+        return done
+
+    def take(self):
+        return self._take() if self.nals else None
+
+    def _take(self):
+        nals, self.nals, self.has_vcl = self.nals, [], False
+        # 保险：IDR 前没有 SPS/PPS 时补上缓存的那份，保证控制端随时能起解码
+        if any((n[0] & 0x1F) == 5 for n in nals) and not any((n[0] & 0x1F) == 7 for n in nals):
+            prefix = [x for x in (self.sps, self.pps) if x]
+            nals = prefix + nals
+        return nals
+
+
+# --------------------------------------------------------------------------- #
+# RTP 发送
+# --------------------------------------------------------------------------- #
+
+class RtpSender:
+    """RFC 6184：单 NAL / FU-A，12 字节头，marker 标在访问单元最后一个包上。"""
+
+    def __init__(self, host: str, port: int, fps: int = 30):
+        self.addr = (host, port)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
+        except OSError:
+            pass
+        try:
+            self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0x10)   # IPTOS_LOWDELAY
+        except OSError:
+            pass
+        self.ssrc = random.getrandbits(32)
+        self.seq = random.getrandbits(16)
+        self.ts = random.getrandbits(32)
+        self.step = max(1, int(90000 / max(1, fps)))
+        self.frames = 0
+        self.bytes = 0
+
+    def send_au(self, nals):
+        if not nals:
+            return
+        self.ts = (self.ts + self.step) & 0xFFFFFFFF
+        last = len(nals) - 1
+        for idx, nal in enumerate(nals):
+            self._send_nal(nal, idx == last)
+        self.frames += 1
+
+    def _send_nal(self, nal: bytes, last_nal: bool):
+        size = len(nal)
+        if size <= MAX_PAYLOAD:
+            pkt = self._header(last_nal) + nal
+            self._send(pkt)
+            return
+        indicator = (nal[0] & 0xE0) | 28
+        off = 1
+        while off < size:
+            chunk = min(MAX_PAYLOAD, size - off)
+            end = off + chunk
+            is_last = end >= size
+            fu = (0x80 if off == 1 else 0) | (0x40 if is_last else 0) | (nal[0] & 0x1F)
+            pkt = self._header(is_last and last_nal) + bytes((indicator, fu)) + nal[off:end]
+            self._send(pkt)
+            off = end
+
+    def _header(self, marker: bool) -> bytes:
+        self.seq = (self.seq + 1) & 0xFFFF
+        return struct.pack("!BBHII", 0x80, (0x80 if marker else 0) | RTP_PT,
+                           self.seq, self.ts, self.ssrc)
+
+    def _send(self, pkt: bytes):
+        try:
+            self.sock.sendto(pkt, self.addr)
+            self.bytes += len(pkt)
+        except OSError as exc:
+            LOG.debug("rtp send failed: %s", exc)
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+# --------------------------------------------------------------------------- #
+# 编码管线
+# --------------------------------------------------------------------------- #
+
+def build_command(source: str, quality: str, bps: int, fps: int, sw_uvc: bool,
+                  denoise: str = "cdn_off"):
+    w, h, default_fps = SIZES[quality]
+    fps = fps or default_fps
+
+    if source == "csi":
+        return [
+            "rpicam-vid", "-t", "0", "-n",
+            "--inline", "--codec", "h264",
+            "--width", str(w), "--height", str(h), "--framerate", str(fps),
+            "--bitrate", str(bps), "--intra", str(fps),
+            "--profile", "baseline", "--level", "4.2",
+            "--denoise", denoise,
+            "--flush", "-o", "-",
+        ]
+
+    if source.startswith("uvc:"):
+        dev = source.split(":", 1)[1]
+        head = ["ffmpeg", "-hide_banner", "-loglevel", "error",
+                "-fflags", "nobuffer", "-flags", "low_delay",
+                "-f", "v4l2", "-input_format", "mjpeg",
+                "-video_size", f"{w}x{h}", "-framerate", str(fps), "-i", dev]
+        if not sw_uvc:
+            return head + ["-c:v", "h264_v4l2m2m", "-b:v", str(bps), "-g", str(fps),
+                           "-bf", "0", "-flush_packets", "1", "-f", "h264", "pipe:1"]
+        return head + ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+                       "-profile:v", "baseline", "-g", str(fps), "-b:v", str(bps),
+                       "-flush_packets", "1", "-f", "h264", "pipe:1"]
+
+    # test / 兜底
+    return ["ffmpeg", "-hide_banner", "-loglevel", "error", "-re", "-f", "lavfi",
+            "-i", f"testsrc2=size={w}x{h}:rate={fps}",
+            "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+            "-profile:v", "baseline", "-g", str(fps), "-b:v", str(bps),
+            "-flush_packets", "1", "-f", "h264", "pipe:1"]
+
+
+def detect_source() -> str:
+    """csi / uvc:/dev/videoN / test 的自动探测。"""
+    try:
+        out = subprocess.run(["rpicam-hello", "--list-cameras"],
+                             capture_output=True, text=True, timeout=15)
+        if re.search(r"^\s*0\s*:", out.stdout, re.M):
+            return "csi"
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        pass
+
+    try:
+        for dev in sorted(glob.glob("/dev/video*")):
+            info = subprocess.run(["v4l2-ctl", "-d", dev, "--info"],
+                                  capture_output=True, text=True, timeout=5)
+            text = (info.stdout or "") + (info.stderr or "")
+            if "uvcvideo" in text:
+                return "uvc:" + dev
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        pass
+    return "test"
+
+
+# --------------------------------------------------------------------------- #
+# 推流器（单工作线程，参数变了就重启编码器）
+# --------------------------------------------------------------------------- #
+
+class Streamer:
+    def __init__(self, source: str, quality: str, fps: int, bps: int,
+                 live_bitrate: str = "down", denoise: str = "cdn_off"):
+        self.source = source
+        self.live_bitrate = live_bitrate
+        self.cfg_denoise = denoise
+        self.quality = quality if quality in SIZES else "720p"
+        self.fps = fps
+        self.bps = bps or DEFAULT_BPS[self.quality]
+        self.host = None
+        self.port = 5000
+        self.tcp = False
+
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="streamer", daemon=True)
+
+        self.streaming = False
+        self.frames = 0
+        self.bytes = 0
+        self.last_frame_at = 0.0
+        self.sw_uvc = False
+        self._last_emit_at = 0.0
+        self._bps_at = 0.0
+        self._ignored_bps = 0
+        self._proc = None
+        self._sock_tcp = None
+
+    # -- 外部接口 ---------------------------------------------------------- #
+
+    def start(self):
+        if not self._thread.is_alive():
+            self._thread.start()
+
+    def begin(self, host: str, port: int, quality: str, tcp: bool, bps: int = 0):
+        port = int(port or 5000)
+        with self._lock:
+            # 控制端在等首帧时会连续重发 start；参数没变就别重启编码器，
+            # 否则每次重启都会推迟首帧，反过来触发更多 start。
+            if (self.streaming and host == self.host and port == self.port
+                    and bool(tcp) == self.tcp and quality == self.quality):
+                LOG.debug("start ignored: already streaming %s -> %s:%s",
+                          quality, host, port)
+                return
+            self.host, self.port, self.tcp = host, port, bool(tcp)
+            if quality in SIZES:
+                self.quality = quality
+            # 每次「重新连上」都回到该档位默认码率：
+            # ABR 降下去之后不会再升（升码率要重启编码器），重连是唯一的恢复点。
+            self.bps = DEFAULT_BPS[self.quality]
+            if bps > 0:
+                self.bps = max(BPS_MIN, min(BPS_MAX, int(bps)))
+        LOG.info("start streaming to %s:%s quality=%s bps=%s", host, port, self.quality, self.bps)
+        self._wake.set()
+
+    def end(self):
+        with self._lock:
+            self.host = None
+        self.streaming = False
+        self._wake.set()
+
+    def set_quality(self, quality: str):
+        if quality not in SIZES:
+            return
+        with self._lock:
+            self.quality = quality
+            self.bps = DEFAULT_BPS[quality]
+        self._wake.set()
+
+    def set_bitrate(self, bps: int, force: bool = False):
+        """
+        ABR 的码率指令。注意：树莓派改码率只能重启 rpicam-vid，
+        而相机重新初始化要 ~2.5 秒，用户看到的就是「卡一下」。
+        所以默认（down）只接受大幅降码率，且 20 秒内最多一次；
+        升码率只在下次自然重启（换画质/重连）时生效。
+        控制端手动选码率时带 force=true，立即生效。
+        """
+        bps = max(BPS_MIN, min(BPS_MAX, int(bps)))
+        with self._lock:
+            cur = self.bps
+            if abs(bps - cur) <= max(60_000, int(cur * 0.08)):
+                return
+            if self.streaming and not force:
+                if self.live_bitrate == "off":
+                    LOG.info("bitrate %d ignored (live-bitrate=off)", bps)
+                    return
+                if self.live_bitrate == "down" and bps > cur:
+                    lvl = LOG.debug if bps == self._ignored_bps else LOG.info
+                    lvl("bitrate %d ignored (increase needs restart)", bps)
+                    self._ignored_bps = bps
+                    return
+                if time.monotonic() - self._bps_at < 20.0:
+                    LOG.info("bitrate %d ignored (rate limit)", bps)
+                    return
+            self.bps = bps
+            self._bps_at = time.monotonic()
+        LOG.info("bitrate -> %d (restart encoder)", bps)
+        self._wake.set()
+
+    def close(self):
+        self._stop.set()
+        self._wake.set()
+
+    # -- 工作线程 ---------------------------------------------------------- #
+
+    def _run(self):
+        while not self._stop.is_set():
+            with self._lock:
+                host, port, tcp = self.host, self.port, self.tcp
+                quality, bps = self.quality, self.bps
+                source = self.source
+            if not host:
+                self._wake.wait(0.25)
+                self._wake.clear()
+                continue
+            self._wake.clear()
+            try:
+                self._pump(host, port, tcp, quality, bps, source)
+            except Exception as exc:                      # 不要让线程死掉
+                LOG.exception("pipeline error: %s", exc)
+                self._wake.wait(1.0)
+            finally:
+                self.streaming = False
+                self._kill_proc()
+                self._close_tcp()
+
+    def _pump(self, host, port, tcp, quality, bps, source):
+        cmd = build_command(source, quality, bps, self.fps, self.sw_uvc, self.cfg_denoise)
+        LOG.info("encoder: %s", " ".join(cmd))
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except FileNotFoundError as exc:
+            LOG.error("encoder missing: %s", exc)
+            self._wake.wait(3.0)
+            return
+
+        self._proc = proc
+        sender = None if tcp else RtpSender(host, port, self.fps or SIZES[quality][2])
+        if tcp:
+            try:
+                self._sock_tcp = socket.create_connection((host, port), timeout=3)
+                self._sock_tcp.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError as exc:
+                LOG.warning("tcp connect failed: %s", exc)
+                return
+
+        parser, aub = AnnexBParser(), AuBuilder()
+        started = time.monotonic()
+        last_data = started
+        self.streaming = True
+        self.last_frame_at = time.time()
+        LOG.info("streaming %s -> %s:%s (%s)", quality, host, port, "tcp" if tcp else "udp")
+
+        try:
+            fd = proc.stdout.fileno()
+            while not self._stop.is_set() and not self._wake.is_set():
+                # 有半帧在等下一帧时缩短超时，最多多 2ms 延迟
+                timeout = 0.002 if aub.has_vcl else 0.2
+                ready, _, _ = select.select([fd], [], [], timeout)
+                if not ready:
+                    if aub.has_vcl:
+                        self._emit(aub.take(), sender)
+                    if proc.poll() is not None:
+                        LOG.warning("encoder exited (%s)", proc.returncode)
+                        break
+                    if time.monotonic() - last_data > 5.0:
+                        LOG.warning("no encoded data for 5s, restarting encoder")
+                        break
+                    continue
+
+                data = os.read(fd, 1 << 16)
+                if not data:
+                    break
+                last_data = time.monotonic()
+
+                for nal in parser.feed(data):
+                    done = aub.push(nal)
+                    if done:
+                        self._emit(done, sender)
+
+            # 参数变更/退出前把最后一帧吐出去
+            tail = aub.take()
+            if tail:
+                self._emit(tail, sender)
+
+            # 编码器启动 3 秒内就挂掉，多半是硬件编码不支持，换成软件编码重试一次
+            if (proc.poll() not in (None, 0) and not self.sw_uvc
+                    and source.startswith("uvc:") and time.monotonic() - started < 3.0):
+                err = proc.stderr.read(2000).decode("utf-8", "replace").strip()
+                LOG.warning("h264_v4l2m2m failed (%s), fallback to libx264", err[-300:])
+                self.sw_uvc = True
+                self._wake.set()
+        finally:
+            if sender:
+                sender.close()
+
+    def _emit(self, nals, sender):
+        now = time.time()
+        gap = now - (self._last_emit_at or now)
+        if gap > 0.4:
+            LOG.warning("frame gap %.0f ms", gap * 1000)
+        self._last_emit_at = now
+        self.frames += 1
+        self.last_frame_at = now
+        if sender is not None:
+            sender.send_au(nals)
+            self.bytes += sender.bytes
+            sender.bytes = 0
+            return
+        sock = self._sock_tcp
+        if sock is None:
+            return
+        try:
+            for nal in nals:
+                sock.sendall(b"\x00\x00\x00\x01" + nal)
+                self.bytes += len(nal) + 4
+        except OSError as exc:
+            LOG.warning("tcp send failed: %s", exc)
+            self._wake.set()
+
+    def _kill_proc(self):
+        proc, self._proc = self._proc, None
+        if proc is None:
+            return
+        try:
+            proc.kill()
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+        try:
+            proc.stdout.close()
+            proc.stderr.close()
+        except Exception:
+            pass
+
+    def _close_tcp(self):
+        sock, self._sock_tcp = self._sock_tcp, None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+# --------------------------------------------------------------------------- #
+# 遥测
+# --------------------------------------------------------------------------- #
+
+def read_temp() -> float:
+    try:
+        return int(Path("/sys/class/thermal/thermal_zone0/temp").read_text()) / 1000.0
+    except (OSError, ValueError):
+        return 0.0
+
+
+def read_link():
+    """返回 (rssi_dbm, link_mbps)。有 WiFi 用 /proc/net/wireless，否则用有线速率。"""
+    try:
+        for line in Path("/proc/net/wireless").read_text().splitlines():
+            m = re.match(r"\s*(\w+):\s+[0-9a-f:]+\s+(\S+)\s+(\S+)", line)
+            if not m:
+                continue
+            sig = int(float(m.group(3).rstrip(".")))
+            if sig < 0:
+                link = 0
+                try:
+                    link = int(Path(f"/sys/class/net/{m.group(1)}/speed").read_text())
+                except (OSError, ValueError):
+                    pass
+                return sig, link
+    except OSError:
+        pass
+    for name in ("eth0", "end0"):
+        try:
+            return -40, int(Path(f"/sys/class/net/{name}/speed").read_text())
+        except (OSError, ValueError):
+            continue
+    return -40, 0
+
+
+class Telemetry(threading.Thread):
+    def __init__(self, streamer: Streamer, mode: str = "car"):
+        super().__init__(name="telemetry", daemon=True)
+        self.streamer = streamer
+        self.mode = mode
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.port = 5002
+        self._stop = threading.Event()
+        self.prev_frames = 0
+        self.prev_bytes = 0
+        self.prev_at = time.monotonic()
+        self.arm_state = False
+
+    def run(self):
+        while not self._stop.is_set():
+            try:
+                self._tick()
+            except Exception as exc:
+                LOG.debug("telemetry: %s", exc)
+            self._stop.wait(1.0)
+
+    def _tick(self):
+        host = self.streamer.host
+        if not host:
+            return
+        now = time.monotonic()
+        dt = max(1e-3, now - self.prev_at)
+        fps = int((self.streamer.frames - self.prev_frames) / dt)
+        kbps = int((self.streamer.bytes - self.prev_bytes) * 8 / dt / 1000)
+        self.prev_frames, self.prev_bytes, self.prev_at = self.streamer.frames, self.streamer.bytes, now
+
+        w, h, _ = SIZES[self.streamer.quality]
+        rssi, link = read_link()
+        msg = {
+            "type": "tele", "mode": self.mode,
+            "w": w, "h": h, "fps": fps, "kbps": kbps,
+            "camEnc": 0,                       # 树莓派侧不好量 cam→enc，置 0
+            "bat": -1, "chg": True,            # 无电池：控制端显示 "--"
+            "temp": round(read_temp(), 1),
+            "rssi": rssi, "link": link,
+            "fc": {"connected": False, "armed": self.arm_state},
+            "ai": {"enabled": False, "autonomy": False, "state": "",
+                   "emotion": "", "user": "", "reply": "", "ptt": False},
+        }
+        try:
+            self.sock.sendto(json.dumps(msg, separators=(",", ":")).encode(), (host, self.port))
+        except OSError:
+            pass
+
+    def close(self):
+        self._stop.set()
+        self.sock.close()
+
+
+# --------------------------------------------------------------------------- #
+# 控制服务
+# --------------------------------------------------------------------------- #
+
+class ControlServer:
+    """UDP 5001：配对签名、seq 去重、失败封禁，命令集与 App 的 ControlServer.kt 对齐。"""
+
+    def __init__(self, app: "App", port: int = 5001):
+        self.app = app
+        self.port = port
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("0.0.0.0", port))
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, name="control", daemon=True)
+
+        self._fail = {}       # ip -> [failures, ban_until]
+        self._seq = {}        # ip -> [last_seq, last_seq_at]
+
+    def start(self):
+        self._thread.start()
+
+    def close(self):
+        self._stop.set()
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+    # -- 主循环 ------------------------------------------------------------ #
+
+    def _loop(self):
+        while not self._stop.is_set():
+            try:
+                data, addr = self.sock.recvfrom(4096)
+            except OSError:
+                break
+            ip = addr[0]
+            try:
+                envelope = json.loads(data.decode("utf-8", "replace"))
+            except ValueError:
+                continue                      # 局域网里的其它广播包
+            if not isinstance(envelope, dict):
+                continue
+            try:
+                self._handle(envelope, addr, ip)
+            except Exception as exc:
+                LOG.debug("control error from %s: %s", ip, exc)
+
+    def _handle(self, envelope, addr, ip):
+        token = self.app.pairing.token
+
+        if "p" in envelope:
+            body = envelope.get("p") or ""
+            if not self.app.pairing.verify(body, str(envelope.get("sig") or "")):
+                self._reject(addr, ip)
+                return
+            try:
+                payload = json.loads(body)
+            except ValueError:
+                return
+        else:
+            # 未配对时只允许 discover / pair，且不泄露状态（与 App 行为一致）
+            cmd0 = envelope.get("cmd")
+            if cmd0 == "discover":
+                self._reply(addr, {"ok": True, "pairing": bool(token),
+                                   "auto_pair": self.app.pair_open(ip)})
+            elif cmd0 == "pair":
+                self.app.handle_pair(addr, ip)
+            else:
+                self._reject(addr, ip)
+            return
+
+        self._fail.pop(ip, None)
+
+        seq = int(payload.get("seq") or 0)
+        if seq > 0:
+            now = time.time()
+            old, old_at = self._seq.get(ip, (0, 0.0))
+            if old and seq <= old and now - old_at < 600:
+                self._reply(addr, {"ok": False, "error": "replay"})
+                return
+            self._seq[ip] = (seq, now)
+
+        cmd = payload.get("cmd") or ""
+        if cmd in ("car", "ctrl"):          # 30Hz 摇杆包，别刷日志
+            LOG.debug("control: %s from %s", cmd, ip)
+        else:
+            LOG.info("control: %s from %s", cmd, ip)
+        self.app.dispatch(cmd, payload, addr)
+
+    def _reject(self, addr, ip):
+        now = time.time()
+        fails, ban = self._fail.get(ip, (0, 0.0))
+        if now < ban:
+            return
+        fails += 1
+        if fails >= 5:
+            self._fail[ip] = (0, now + 60)
+            LOG.warning("control auth banned 60s: %s", ip)
+            return
+        self._fail[ip] = (fails, ban)
+        LOG.warning("control auth failed: %s", ip)
+        self._reply(addr, {"ok": False, "error": "auth"})
+
+    def _reply(self, addr, obj):
+        try:
+            self.sock.sendto(json.dumps(obj, separators=(",", ":")).encode(), addr)
+        except OSError:
+            pass
+
+
+# --------------------------------------------------------------------------- #
+# 应用主体
+# --------------------------------------------------------------------------- #
+
+class App:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.mode = cfg.mode
+        self.pairing = PairingStore(Path(cfg.state_dir) / "pairing")
+        self.source = cfg.source if cfg.source != "auto" else detect_source()
+        self.streamer = Streamer(self.source, cfg.quality, cfg.fps, cfg.bitrate,
+                                 cfg.live_bitrate, cfg.denoise)
+        self.telemetry = Telemetry(self.streamer, self.mode)
+        self.control = ControlServer(self, cfg.ctrl_port)
+        self._cmd_sock = None
+        self.started_at = time.time()
+        self.paired_file = Path(cfg.state_dir) / "paired"
+        self.pair_deadline = self.started_at + max(0, cfg.pair_window)
+
+    def run(self):
+        LOG.info("pairing code: %s", self.pairing.display)
+        LOG.info("source: %s", self.source)
+        self.streamer.start()
+        self.telemetry.start()
+        self.control.start()
+
+        if self.cfg.autostart and self.cfg.host:
+            self.streamer.begin(self.cfg.host, self.cfg.stream_port,
+                                self.cfg.quality, False)
+
+        try:
+            while True:
+                time.sleep(1.0)
+        except KeyboardInterrupt:
+            LOG.info("bye")
+        finally:
+            self.control.close()
+            self.telemetry.close()
+            self.streamer.close()
+
+    # -- 自动配对 ---------------------------------------------------------- #
+
+    def pair_open(self, ip: str) -> bool:
+        """是否允许这个来源免配对码取令牌：
+        配网热点里的客户端（人在设备旁边），或者开机后的配对窗口内且还没人配对过。"""
+        if ip.startswith("10.42.0."):
+            return True
+        if not self.paired_file.exists():
+            return True                    # 还没被认领：无头设备常规做法，谁先来谁配对
+        try:
+            recorded = self.paired_file.read_text().split()[0]
+        except (OSError, IndexError):
+            recorded = ""
+        if recorded == ip:
+            return True                    # 同一台控制端重装 App 也能再配对
+        return time.time() < self.pair_deadline   # 开机窗口内允许换一台控制端
+
+    def handle_pair(self, addr, ip: str):
+        if not self.pair_open(ip):
+            LOG.warning("pair refused from %s (window closed)", ip)
+            self.control._reply(addr, {"ok": False, "error": "pair closed"})
+            return
+        self.paired_file.parent.mkdir(parents=True, exist_ok=True)
+        self.paired_file.write_text(f"{ip} {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+        LOG.info("paired with %s (auto)", ip)
+        self.control._reply(addr, {
+            "ok": True,
+            "token": self.pairing.token,
+            "pairing": self.pairing.display,
+            "name": socket.gethostname(),
+            "ip": ip,
+            "mode": self.mode,
+            "qualities": [
+                {"id": q, "w": wh[0], "h": wh[1], "fps": wh[2],
+                 "bps": DEFAULT_BPS[q]} for q, wh in SIZES.items()
+            ],
+            "bitrates": BITRATE_CHOICES,
+            "status": self.status_text(),
+        })
+
+    # -- 状态 / 命令分发 ---------------------------------------------------- #
+
+    def status_obj(self):
+        return {
+            "ok": True,
+            "paired": True,
+            "state": "streaming" if self.streamer.streaming else "idle",
+            "status": self.status_text(),
+            "mode": self.mode,
+            "src": self.source,
+            "quality": self.streamer.quality,
+            "bitrate": self.streamer.bps,
+            "qualities": [
+                {"id": q, "w": wh[0], "h": wh[1], "fps": wh[2],
+                 "bps": DEFAULT_BPS[q]} for q, wh in SIZES.items()
+            ],
+            "bitrates": BITRATE_CHOICES,
+            # 方便外部算真实帧率/码率：隔几秒取两次做差
+            "frames": self.streamer.frames,
+            "bytes": self.streamer.bytes,
+            "t": round(time.time(), 3),
+        }
+
+    def status_text(self):
+        w, h, _ = SIZES[self.streamer.quality]
+        return f"{w}x{h} · {self.streamer.bps // 1000}kbps · {self.source}"
+
+    def dispatch(self, cmd, payload, addr):
+        if cmd in ("discover", "status"):
+            if not payload.get("seq") and cmd == "discover":
+                self.control._reply(addr, {"ok": True, "pairing": True})
+                return
+            self.control._reply(addr, self.status_obj())
+
+        elif cmd == "start":
+            host = payload.get("host") or addr[0]
+            # Waydroid / 模拟器给的是容器内网地址（192.168.240.x、10.0.2.x），
+            # 外面根本路由不到，这时改用控制包的真实来源地址。
+            if host.startswith("192.168.240.") or host.startswith("10.0.2."):
+                LOG.info("target %s is container NAT, using source %s", host, addr[0])
+                host = addr[0]
+            port = int(payload.get("port") or self.cfg.stream_port)
+            quality = payload.get("quality") or self.streamer.quality
+            self.streamer.begin(host, port, quality, bool(payload.get("tcp")),
+                                int(payload.get("bps") or 0))
+            self.control._reply(addr, self.status_obj())
+
+        elif cmd == "stop":
+            self.streamer.end()
+            self.control._reply(addr, self.status_obj())
+
+        elif cmd == "quality":
+            self.streamer.set_quality(payload.get("quality") or "720p")
+            self.control._reply(addr, self.status_obj())
+
+        elif cmd == "bitrate":
+            self.streamer.set_bitrate(int(payload.get("bps") or 0),
+                                      bool(payload.get("force")))
+            self.control._reply(addr, self.status_obj())
+
+        elif cmd == "pair":
+            self.handle_pair(addr, addr[0])
+
+        elif cmd == "arm":
+            self.telemetry.arm_state = bool(payload.get("on"))
+            self._hook(cmd, payload)
+            self.control._reply(addr, self.status_obj())
+
+        elif cmd in ("torch", "ai", "aiptt", "aistop"):
+            self._hook(cmd, payload)
+            self.control._reply(addr, self.status_obj())
+
+        elif cmd == "ctrl":
+            self._hook(cmd, payload)          # 摇杆，不回复以免抢带宽
+
+        elif cmd == "car":
+            self._hook(cmd, payload)
+
+        else:
+            self.control._reply(addr, {"ok": False, "error": "unknown cmd"})
+
+    def _hook(self, cmd, payload):
+        """遥控指令转给执行器：优先 Unix 数据报（PWM 守护进程），否则跑外挂脚本。"""
+        data = json.dumps({"cmd": cmd, **payload}, separators=(",", ":"))
+        if self.cfg.cmd_socket and cmd in ("car", "ctrl", "arm", "stop", "aistop"):
+            try:
+                if self._cmd_sock is None:
+                    self._cmd_sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+                self._cmd_sock.sendto(data.encode(), self.cfg.cmd_socket)
+            except OSError as exc:
+                LOG.debug("cmd socket: %s", exc)
+            return
+        hook = self.cfg.cmd_hook
+        if not hook:
+            return
+
+        def call():
+            try:
+                subprocess.run([hook], input=data.encode(), timeout=2,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception as exc:
+                LOG.debug("hook failed: %s", exc)
+
+        threading.Thread(target=call, daemon=True).start()
+
+
+# --------------------------------------------------------------------------- #
+# 入口
+# --------------------------------------------------------------------------- #
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        description="VideoLink 树莓派被控端（RTP/H.264 + 配对控制 + 遥测）")
+    ap.add_argument("--source", default="auto",
+                    help="auto | csi | uvc:/dev/video2 | test")
+    ap.add_argument("--quality", default="720p", choices=list(SIZES))
+    ap.add_argument("--fps", type=int, default=0, help="0 = 用档位默认帧率")
+    ap.add_argument("--bitrate", type=int, default=0, help="0 = 用档位默认码率")
+    ap.add_argument("--ctrl-port", type=int, default=5001)
+    ap.add_argument("--stream-port", type=int, default=5000)
+    ap.add_argument("--state-dir", default="/var/lib/videolink-pi")
+    ap.add_argument("--mode", default="car", choices=["car", "drone"],
+                    help="被控端自己的模式，控制端只负责显示（默认 car）")
+    ap.add_argument("--pair-window", type=int, default=900,
+                    help="开机后多少秒内允许免配对码自动配对（默认 900）")
+    ap.add_argument("--live-bitrate", default="down", choices=["off", "down", "on"],
+                    help="ABR 码率指令：off=不重启编码器，down=只接受降码率(默认)，on=都接受")
+    ap.add_argument("--denoise", default="cdn_off",
+                    choices=["off", "cdn_off", "cdn_fast", "cdn_hq", "auto"],
+                    help="ISP 降噪；1080p 下 cdn_off 才能跑到 ~28fps（默认）")
+    ap.add_argument("--cmd-socket", default="", help="遥控指令转发的 Unix 数据报套接字（PWM 用）")
+    ap.add_argument("--cmd-hook", default="", help="遥控指令外挂脚本，JSON 从 stdin 进")
+    ap.add_argument("--autostart", action="store_true", help="启动即推流到 --host")
+    ap.add_argument("--host", default="")
+    ap.add_argument("--print-pairing", action="store_true")
+    ap.add_argument("--reset-pairing", action="store_true")
+    ap.add_argument("--list-sources", action="store_true")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    cfg = ap.parse_args(argv)
+
+    logging.basicConfig(
+        level=logging.DEBUG if cfg.verbose else logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        datefmt="%H:%M:%S",
+    )
+
+    if cfg.list_sources:
+        print(detect_source())
+        return 0
+
+    if cfg.print_pairing or cfg.reset_pairing:
+        store = PairingStore(Path(cfg.state_dir) / "pairing")
+        if cfg.reset_pairing:
+            store.reset()
+        print(store.display)
+        return 0
+
+    App(cfg).run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

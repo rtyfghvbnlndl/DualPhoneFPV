@@ -45,6 +45,7 @@ videolink/
 ├── controller/              Android 控制端（另一台手机）
 │   ├── src/main/            共用 UI / RTP 接收 / 地图 / 配对
 │   └── src/compat/          multidex 清单覆盖
+├── pi/                      树莓派被控端（RTP 推流 + 配对控制 + 无头配网 + PWM 电调/舵机）
 ├── dist/                    发布用 APK（modern / compat）
 └── receiver/
     ├── videolink.sdp         RTP 会话描述（端口 5000）

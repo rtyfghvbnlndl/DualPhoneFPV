@@ -1,0 +1,18 @@
+[Unit]
+Description=VideoLink Pi PWM 电调/舵机 (GPIO12=PWM0, GPIO13=PWM1)
+Documentation=https://github.com/rtyfghvbnlndl/DualPhoneFPV
+After=pigpiod.service videolink-pi.service
+Wants=pigpiod.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/videolink-pi/videolink_pi_pwm.py --socket-path /run/videolink-pi/cmd.sock
+Restart=always
+RestartSec=2
+# 退出时也会回中位，但再兜一层超时
+TimeoutStopSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

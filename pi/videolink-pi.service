@@ -1,0 +1,20 @@
+[Unit]
+Description=VideoLink Pi source (树莓派被控端)
+Documentation=https://github.com/rtyfghvbnlndl/DualPhoneFPV
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 画质/来源都可用命令行改；--source auto 会在 CSI 摄像头 / USB 采集卡 / 测试图之间自动选择
+ExecStart=/usr/bin/python3 /opt/videolink-pi/videolink_pi.py --source auto --quality 720p --live-bitrate down --cmd-socket /run/videolink-pi/cmd.sock
+Restart=always
+RestartSec=2
+# 摄像头节点属于 video 组；接 GPIO/串口时按需放开
+SupplementaryGroups=video
+Nice=-5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

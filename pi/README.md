@@ -1,0 +1,240 @@
+# VideoLink 树莓派被控端（pi/）
+
+把树莓派做成 [DualPhoneFPV](https://github.com/rtyfghvbnlndl/DualPhoneFPV) 里「被控端」
+（手机端 App 的角色）的替代品：树莓派负责采集 + H.264 编码 + RTP 推流，Android 控制端
+App 照常观看、遥控、看遥测。协议与手机端逐字节兼容，控制端**不需要改任何代码**。
+
+```
+树莓派 (CSI 摄像头 / USB HDMI 采集卡)
+   ├─ UDP 5000  RTP/H.264  ───────────────▶  Android 控制端
+   ├─ UDP 5001  控制命令 + HMAC 配对  ◀────
+   └─ UDP 5002  遥测 1Hz            ─────▶
+```
+
+## 协议对照（与手机端源码一致）
+
+| 项目 | 实现 |
+|---|---|
+| 视频 | RFC 6184 RTP，PT=96，单 NAL + FU-A，payload 1200 B，1 秒 GOP，IDR 前带 SPS/PPS |
+| 控制 | `<json>` 或 `{"p":"<json>","sig":"HMAC-SHA256(配对码, p)"}`，配对码 8 位（去掉 I/O/1/0） |
+| 去重 | 按来源 IP 记 `seq`，10 分钟内旧包回 `{"error":"replay"}` |
+| 封禁 | 签名错误 5 次封禁该 IP 60 秒，期间不回复 |
+| 未配对 | 只回 `{"ok":true,"pairing":true}`，不泄露状态 |
+| 命令 | `discover / pair / status / start / stop / quality / bitrate / torch / arm / ctrl / car / ai / aiptt / aistop` |
+| 遥测 | `{"type":"tele","w","h","fps","kbps","camEnc","bat","chg","temp","rssi","link","fc","ai"}`，1 Hz |
+
+## 安装
+
+```bash
+# 树莓派上（Raspberry Pi OS Bookworm，需要 rpicam-vid 或 ffmpeg）
+cd pi/
+./install.sh                       # 装到 /opt/videolink-pi 并 enable systemd
+# 如果之前在用 ustreamer / mjpg-streamer：
+VIDELINK_STOP_USTREAMER=1 ./install.sh
+```
+
+装完会打印配对码：
+
+```bash
+sudo cat /var/lib/videolink-pi/pairing     # 例如 ABCD3EFG -> 控制端填 ABCD-3EFG
+```
+
+服务：
+
+| 服务 | 作用 |
+|---|---|
+| `videolink-pi` | 主服务：RTP 推流 + 控制 + 遥测 |
+| `videolink-pi-setup` | 无头配网（只在没配好网时启动） |
+| `videolink-pi-pwm` | 电调/舵机 PWM 输出（需要 pigpiod） |
+
+```bash
+sudo systemctl status videolink-pi
+sudo journalctl -u videolink-pi -f
+```
+
+> 摄像头同一时间只能被一个进程占用。仓库原来的 `run.service`（`~/Documents/run.sh`，
+> 拉起两个 ustreamer）会和本服务抢 `/dev/video0`，安装时请一并停掉：
+> `sudo systemctl disable --now run.service`
+
+## 无头配网（树莓派没有屏幕键盘）
+
+首次烧好系统、还没配网时，树莓派会自动开一个开放热点 `VideoLink-Pi`（10.42.0.1）：
+
+1. 手机连上 `VideoLink-Pi`，Android 会弹「登录到网络」，没有就手动开 `http://10.42.0.1/`；
+2. 页面里选 WiFi、输密码（也可以直接点树莓派里已保存的网络）；页面上有 8 位配对码，可改；
+3. 点「连接并保存」，树莓派切回客户端模式连上 WiFi，热点消失，手机自动回原网络；
+4. 控制端 App 里点「发现」自动填 IP，再填配对码即可。
+
+细节：
+
+- 提交后 60 秒连不上会自动退回热点，页面显示失败原因，可重试；
+- 15 分钟没操作会退回原来的网络；
+- 新网络一律建成 `videolink-<ssid>` 连接，**不会删改**你已有的同名连接；失败会删除临时连接并恢复原网络；
+- 已配过网但开机 45 秒还连不上（换了环境/改了密码），会自动进配网模式，不会失联变砖；
+- 配好后写 `/var/lib/videolink-pi/provisioned`，想重新配网：
+  `sudo rm -f /var/lib/videolink-pi/provisioned && sudo systemctl restart videolink-pi-setup`。
+
+## 自动配对（控制端 App 1.2+）
+
+控制端支持「打开 App 就自动发现 + 自动配对 + 连接」，不用手输配对码：
+
+1. App 启动时如果还没有地址，会广播 `{"cmd":"discover"}`；
+2. 被控端回 `{"ok":true,"pairing":true,"auto_pair":true}`；
+3. App 发 `{"cmd":"pair"}`，被控端在允许的情况下把 8 位配对码回给它；
+4. App 保存配对码并直接开始推流。
+
+被控端什么时候允许 `pair`：
+
+| 情况 | 允许 |
+|---|---|
+| 还没被任何控制端配对过（没有 `/var/lib/videolink-pi/paired`） | 是 |
+| 来自配网热点 `10.42.0.x`（人就在设备旁边） | 是 |
+| 同一台控制端（IP 相同，重装 App 也算） | 是 |
+| 已配对其他设备，且超过开机窗口 | 否，回 `pair closed` |
+
+开机窗口用 `--pair-window` 调（默认 900 秒）。换一台新手机接管时，重启一次树莓派，在窗口内配对即可；或者删掉 `paired` 文件：
+
+```bash
+sudo rm -f /var/lib/videolink-pi/paired
+```
+
+> 安全提示：没被认领的设备对同网段是开放配对的（无头设备只能这样）；配好之后只认那台控制端。
+
+## 设备注册的模式与画质档位
+
+- `--mode car|drone`：**模式由被控端注册**，控制端只负责显示（不再让用户手选）。
+  默认 `car`，会带在 `status` / `pair` 回包和每秒遥测的 `"mode"` 字段里。
+- 分辨率档位（回包里的 `qualities`）：`1080p / 720p / 540p / 480p / 360p`（+ 旧 id `ultra`）；
+- 码率档位（`bitrates`）：1.2 / 1.5 / 2 / 2.5 / 3 / 4 / 6 / 8 / 10 Mbps；
+- 控制端手动选码率时发 `{"cmd":"bitrate","bps":N,"force":true}`，被控端**立刻重启编码器**生效
+  （不受 `--live-bitrate down` 限制），控制端同时关掉 ABR 避免打架。
+- 1080p 需要 `--denoise cdn_off` 才能跑满 30fps（默认已开）。
+
+## 摄像头来源
+
+`--source` 支持：
+
+| 值 | 说明 |
+|---|---|
+| `auto`（默认） | 有 CSI 摄像头用 CSI；否则找 UVC 采集卡（`/dev/videoN`）；都没有用测试图 |
+| `csi` | `rpicam-vid --codec h264`，V4L2 硬件编码，CPU 占用最低 |
+| `uvc:/dev/video2` | HDMI 采集卡走 ffmpeg，先 `h264_v4l2m2m` 硬编，失败自动回退 libx264 |
+| `test` | `testsrc2` 测试图，无摄像头也能联调协议 |
+
+```bash
+python3 videolink_pi.py --list-sources      # 打印自动探测结果
+```
+
+## 常用参数
+
+```bash
+python3 videolink_pi.py \
+  --source auto --quality 720p --mode car \
+  --ctrl-port 5001 --stream-port 5000 \
+  --state-dir /var/lib/videolink-pi \
+  --cmd-socket /run/videolink-pi/cmd.sock
+```
+
+- `--fps`、`--bitrate` 为 0 时用档位默认值（30fps；4/8/2 Mbps，与控制端 ABR 上限一致）
+- `--live-bitrate off|down|on`：控制端 ABR 下发 `{"cmd":"bitrate","bps":...}` 时怎么办。
+  树莓派改码率必须重启 `rpicam-vid`，而相机重新初始化要 **~2.5 秒**（画面会卡一下），
+  所以默认 `down`：只接受**大幅降码率**（≥8% 且 20 秒内最多一次），升码率留到下次换画质/重连时生效。
+  `off` 完全不因码率重启，`on` 恢复成「每次变化都重启」。
+
+## 遥控执行器：PWM 电调 + 舵机
+
+`videolink_pi_pwm.py`（systemd: `videolink-pi-pwm`，依赖 `pigpiod`）：
+
+| 引脚 | PWM 通道 | 接什么 |
+|---|---|---|
+| GPIO12 (pin 32) | PWM0 | 模拟电调信号 |
+| GPIO13 (pin 33) | PWM1 | 舵机信号 |
+
+- 50Hz，1000–2000µs，1500 中位；后端 pigpio → sysfs → RPi.GPIO 软件 PWM
+- 主服务把 `car`/`arm`/`stop` 通过 Unix 数据报转过来（30Hz），不每次起进程
+- 安全：上电 3 秒中位、油门回中 200ms 才解锁、**400ms 无指令自动回中**、`--max-throttle` 限速
+- 手感：`--throttle-expo 0.35`（指数曲线）+ `--slew-per-sec 3.0`（限加速率，防起步猛冲）
+
+```bash
+--max-throttle 0.3        # 首次测试
+--invert-throttle / --invert-steer
+--esc-gpio 18 --servo-gpio 19
+--test                    # 台架自检（车轮架空！）
+```
+
+控制端（App 1.2+）提供 4 套方案：单摇杆 / 方向盘+油门刹车 / 体感转向+油门刹车 / 双摇杆，
+在「设置 → 控制方案」里切换。
+
+## 用命令行调试
+
+`tools/vl_ctl.py` 会像控制端一样加 HMAC 签名，方便不开手机验证：
+
+```bash
+python3 tools/vl_ctl.py discover                                    # 广播发现
+python3 tools/vl_ctl.py -H 192.168.1.50 -t ABCD-EFGH status
+python3 tools/vl_ctl.py -H 192.168.1.50 -t ABCD-EFGH start 192.168.1.23
+python3 tools/vl_ctl.py -H 192.168.1.50 -t ABCD-EFGH quality 1080p
+python3 tools/vl_ctl.py -H 192.168.1.50 -t ABCD-EFGH bitrate 6000000
+python3 tools/vl_ctl.py -H 192.168.1.50 -t ABCD-EFGH car 0.3 -0.2
+python3 tools/vl_ctl.py -H 192.168.1.50 -t ABCD-EFGH stop
+```
+
+PC 上不装 App 也能看画面：
+
+```bash
+ffplay -fflags nobuffer -flags low_delay -probesize 32 -analyzeduration 0 \
+  -protocol_whitelist file,udp,rtp videolink.sdp
+```
+
+## 实测（Pi 3B + OV5647 CSI 摄像头，Android 控制端）
+
+| 画质 | 实际输出 | 控制端 OSD |
+|---|---|---|
+| 720p | 30.0 fps / 4.0 Mbps | 31fps、4232kbps、LOST 0.0% |
+| 1080p | 30.0 fps / 8.1 Mbps | 31fps、8381kbps、LOST 0.0% |
+
+- 1080p 必须加 `--denoise cdn_off`：默认降噪下 ISP 喂不满，只有 23–24 fps；
+  关掉后稳定 30 fps（`rpicam-vid` 42% 单核、python 16%、60.7 °C）。
+- 连续 60 秒 1080p：编码器重启 0 次、`frame gap` 0 次。
+
+## 控制端 ABR 在树莓派上的行为
+
+树莓派改码率只能重启 `rpicam-vid`，相机重新初始化约 **2.5 秒**，所以：
+
+- 启动/重连时总是用该档位默认码率（720p 4M、1080p 8M、ultra 2M，与 ABR 上限一致）；
+- 运行中只接受**降码率**（20 秒最多一次），升码率不重启，重连后恢复；
+- 想要「码率随 ABR 实时升降」，启动加 `--live-bitrate on`，代价是每次变化卡 ~2.5 秒。
+
+## 遥测字段在树莓派上的映射
+
+| 字段 | 来源 |
+|---|---|
+| `temp` | SoC 温度（`/sys/class/thermal/thermal_zone0/temp`），不是电池温度 |
+| `rssi` / `link` | WiFi 用 `/proc/net/wireless` + 网卡速率；有线固定 `-40dBm` + 网口速率 |
+| `bat` / `chg` | 固定 `-1`（OSD 显示 `--`）——树莓派没有电池 |
+| `lat/lon/...` | 不下发（无 GNSS），控制端显示 `NO GPS` |
+| `fc` | `{"connected":false,"armed":<arm 状态>}`，没接飞控 |
+| `camEnc` | 固定 0（树莓派侧量不到相机→编码的耗时） |
+| `ai` | 全空字符串/False，AI 伴飞是手机端的可选模块 |
+
+## 排障
+
+- **`Pipeline handler in use by another process`**：有别的进程占着摄像头，
+  `sudo fuser -v /dev/video0` 查，停掉 ustreamer/motion 等占用方。
+- **`vcgencmd get_throttled` 不是 0**：`0x50005` = 正在欠压 + 历史欠压/降频。
+  换 5V/2.5A 以上的电源和粗一点的线，否则 USB 采集卡会枚举不出来、画面掉帧。
+- **采集卡不出现在 `lsusb`**：先看供电，再换口/换线；Pi 3B 的 USB 口总共只有 ~1.2A。
+- **控制端一直 `SIGNAL LOST`**：确认 5000/UDP 没被防火墙挡、树莓派和控制端在同一网段，
+  `journalctl -u videolink-pi` 里应能看到 `start from x.x.x.x` 和 `streaming`。
+- **配对提示反复弹**：配对码区分大小写去横线，`cat /var/lib/videolink-pi/pairing` 核对；
+  `python3 videolink_pi.py --reset-pairing` 换新码后控制端要重新填。
+- **PWM 不动**：`systemctl status pigpiod videolink-pi-pwm`；GPIO12/13 同时是 I2S 引脚，
+  接了 I2S 音频会冲突，可换 `--esc-gpio 18 --servo-gpio 19`。
+
+## 和手机端的差异
+
+1. 没有 GPS / 电池 / 4G，遥测里相应字段是占位值；
+2. `torch`（闪光灯）、`ai`、`aiptt` 只透传给 `--cmd-hook`，本程序不实现；
+3. `car`/`ctrl` 摇杆指令透传给 `--cmd-socket`（PWM 执行器）或 `--cmd-hook` 脚本；
+4. 编码器是 V4L2 硬编（不是手机 Qualcomm/MTK 编码器），延迟主要花在 libcamera 管线，
+   720p 与 1080p 的差异比手机小。

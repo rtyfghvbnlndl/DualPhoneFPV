@@ -1,0 +1,18 @@
+[Unit]
+Description=VideoLink Pi 无头配网（AP + 网页）
+Documentation=https://github.com/rtyfghvbnlndl/DualPhoneFPV
+After=NetworkManager.service
+Wants=NetworkManager.service
+# 不阻塞主服务：主服务只绑 UDP，没网也能起来等控制端
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/videolink-pi/videolink_pi_setup.py
+# 配好网或 15 分钟超时后自己退出，不自动重启
+Restart=no
+TimeoutStopSec=25
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
