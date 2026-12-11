@@ -6,11 +6,16 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-# H5 没有硬件 H.264 编码器，走 libx264 软编；480p 实测 ~27fps
-ExecStart=/usr/bin/python3 /opt/videolink-pi/videolink_pi.py --profile orangepi --mode drone --quality 480p --live-bitrate down --state-dir /var/lib/videolink-pi
+# H5 没有硬件 H.264 编码器；默认 H.264 软编 480p ~27fps。
+# 控制端选 JPEG 直出时，start 命令里的 codec=jpeg 会切到摄像头 JPEG（720p 30fps）。
+ExecStart=/usr/bin/python3 /opt/videolink-pi/videolink_pi.py --profile orangepi --mode drone --quality 480p --live-bitrate down --state-dir /var/lib/videolink-pi --mjpeg-helper /opt/videolink-pi/videolink_mjpeg
 Restart=always
 RestartSec=2
-# 需要 root：启动编码器前要用 media-ctl 设置 OV5640 的尺寸/格式
+# 只给主进程发 SIGTERM，让它自己按顺序关掉 ffmpeg/videolink_mjpeg。
+# 直接杀整个 cgroup 容易把 sun6i_csi 留在半开状态，严重时触发看门狗重启。
+KillMode=mixed
+TimeoutStopSec=20
+# 需要 root：启动采集前要用 media-ctl 设置 OV5640 的尺寸/格式
 SupplementaryGroups=video
 Nice=-5
 StandardOutput=journal

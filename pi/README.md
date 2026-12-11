@@ -75,7 +75,8 @@ sudo journalctl -u videolink-opi -f
 | 项目 | 说明 |
 |---|---|
 | 编码 | H5 **没有硬件 H.264 编码器**，用 libx264 ultrafast 软编（4×A53 @1GHz） |
-| 480p（640x480） | 实测 30fps 采集、**约 27fps 编码**，1.5Mbps，CPU 约 1.3 核 |
+| 480p（640x480） | 实测 30fps 采集、**约 28–30fps 编码**，1.5Mbps，CPU 约 1.3 核 |
+| 传输 | 默认 `--rtp-direct`：ffmpeg 直接发 RTP，比 Python 打包少一帧缓冲（约 33ms） |
 | 720p（1280x720） | 只有 **约 12fps**，所以档位帧率写 12；要清晰度不要流畅度时选它 |
 | 360p/540p/1080p | sensor 没有这些模式（854x480、960x540 会 EINVAL），profile 里已去掉 |
 | sensor 格式 | 启动前必须用 `media-ctl` 把 OV5640 设成 `UYVY8_2X8/WxH`，否则 STREAMON 报 Broken pipe |
@@ -175,6 +176,53 @@ python3 videolink_pi.py \
   所以默认 `down`：只接受**大幅降码率**（≥8% 且 20 秒内最多一次），升码率留到下次换画质/重连时生效。
   `off` 完全不因码率重启，`on` 恢复成「每次变化都重启」。
 
+## 低延迟：ffmpeg 直发 RTP（`--rtp-direct`）
+
+默认的 Python 打包器要等「下一帧的第一个 slice」才知道上一帧结束，30fps 下会多压一帧
+（约 33ms）。`--rtp-direct` 让 ffmpeg 自己打包 RTP，编码完一帧立刻发：
+
+```bash
+--rtp-direct        # Orange Pi profile 默认打开
+--no-rtp-direct     # 回到 Python 打包（需要 TCP 时自动回退）
+```
+
+为了兼容现有控制端（它的 `RtpViewer` 只认单 NAL 和 FU-A，不认 STAP-A），直发模式加了：
+
+- `-rtpflags h264_mode0`：SPS/PPS 单独成包，不用 STAP-A；
+- `-x264-params ...:slice-max-size=1000`：每个 NAL ≤1KB，不需要 FU-A、也不会触发 IP 分片；
+- `-vsync 0`：不补帧，RTP 时间戳按采集 PTS 走；
+- `-progress pipe:1`：遥测的 `frames`/`bytes` 从 ffmpeg 进度里读。
+
+实测 480p 从 27fps 提到 **28–30fps**（切更多 slice 也更好利用 4 个核），控制端 LOST 0.0%。
+
+> 只在 `v4l2:` / `test` 源上启用；树莓派的 `csi`（rpicam-vid）和 TCP 模式仍走 Python 打包。
+
+### JPEG 直出（实验性，`--codec jpeg`）
+
+OV5640 自带 JPEG 编码，理论上可以跳过 H.264 软编。设备端已经实现（`videolink_mjpeg.c`
+直读 V4L2、去掉驱动 padding，RTP PT=26），但实测 **sensor 的 JPEG 编码器只有约 6Mpx/s**：
+
+| 分辨率 | JPEG 直出 | H.264 软编 |
+|---|---|---|
+| 640x480 | 19.5 fps | 28–30 fps |
+| 1280x720 | 6.8 fps | 11–12 fps |
+| 1920x1080 | 3.3 fps | — |
+
+所以 **JPEG 直出比 H.264 慢**，只在需要极低延迟、能接受低帧率时用；控制端要支持 PT=26
+才能看（当前 App 1.2 只解 H.264）。启动参数：`--codec jpeg`，或在 `start` 命令里带
+`"codec":"jpeg"`。
+
+## 优雅退出与 CSI 驱动
+
+之前 `systemctl stop` 会直接把 ffmpeg `SIGKILL`，`sun6i_csi` 有时会卡在半开状态，
+严重时触发 16 秒硬件看门狗重启整机。现在：
+
+- `videolink_pi.py` 捕获 `SIGTERM`/`SIGINT`，先 `SIGTERM` 停 ffmpeg/采集助手，
+  等它正常关闭 V4L2，再退出；
+- systemd 用 `KillMode=mixed`，只给主进程发信号，不直接杀整个 cgroup。
+
+实测推流中 `systemctl stop` 不再重启，日志会打印 `bye`。
+
 ## 遥控执行器：PWM 电调 + 舵机
 
 `videolink_pi_pwm.py`（systemd: `videolink-pi-pwm`，依赖 `pigpiod`）：
@@ -235,13 +283,14 @@ ffplay -fflags nobuffer -flags low_delay -probesize 32 -analyzeduration 0 \
 
 | 画质 | 采集 | 实际编码输出 | 备注 |
 |---|---|---|---|
-| 480p（640x480） | 30 fps UYVY | **27–28 fps / 1.5 Mbps** | 默认档位，CPU 约 1.3 核、温度 ~57°C |
+| 480p（640x480） | 30 fps UYVY | **28–30 fps / 1.5 Mbps** | 默认档位，CPU 约 1.3 核、温度 ~55°C |
 | 720p（1280x720） | 30 fps UYVY | **11–12 fps / 3 Mbps** | 细节多但明显不流畅 |
 
 - 采集端 30fps 是 OV5640 固定模式，`-framerate 25` 这类请求驱动会忽略；
-- 一帧会被 x264 的 sliced-threads 拆成 4 个 slice，打包器按 `first_mb_in_slice`
-  合并，实测 30fps 输入对应 27–28 个 RTP 访问单元，不会重复计数；
-- 连续 30 秒 480p：无编码器重启、无 `frame gap`。
+- 一帧会被 x264 的 sliced-threads 拆成多个 slice，打包器按 `first_mb_in_slice`
+  合并，不会把一帧拆成几帧发；
+- 开启 `--rtp-direct` 后由 ffmpeg 直发 RTP，480p 稳定在 28–30fps、控制端 LOST 0.0%；
+- 连续 60 秒 480p：无编码器重启、无 `frame gap`、温度 ~55°C。
 
 
 ## 控制端 ABR 在树莓派上的行为

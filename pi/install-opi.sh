@@ -25,9 +25,13 @@ command -v media-ctl >/dev/null 2>&1 || {
 
 echo "==> 安装到 $DEST"
 $SUDO mkdir -p "$DEST" "$DEST/tools" "$STATE"
-$SUDO cp "$SRC/videolink_pi.py" "$SRC/videolink_pi_setup.py" "$DEST/"
+$SUDO cp "$SRC/videolink_pi.py" "$SRC/videolink_pi_setup.py" "$SRC/videolink_mjpeg.c" "$DEST/"
 $SUDO cp "$SRC/tools/vl_ctl.py" "$DEST/tools/"
 $SUDO chmod 0755 "$DEST/videolink_pi.py" "$DEST/videolink_pi_setup.py" "$DEST/tools/vl_ctl.py"
+
+echo "==> 编译 JPEG 采集助手"
+$SUDO cc -O2 -Wall -o "$DEST/videolink_mjpeg" "$DEST/videolink_mjpeg.c"
+$SUDO chmod 0755 "$DEST/videolink_mjpeg"
 
 echo "==> 注册 systemd"
 $SUDO cp "$SRC/videolink-opi.service" "$SRC/videolink-pi-setup.service" /etc/systemd/system/

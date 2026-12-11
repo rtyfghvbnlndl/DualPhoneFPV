@@ -51,6 +51,8 @@ def main():
     ap.add_argument("-H", "--host", default="255.255.255.255")
     ap.add_argument("-p", "--port", type=int, default=5001)
     ap.add_argument("-t", "--token", default="", help="8 位配对码，可带横线")
+    ap.add_argument("--codec", default="", choices=["", "h264", "jpeg"],
+                    help="start 时指定编码：h264 / jpeg（直出）")
     ap.add_argument("--no-wait", action="store_true")
     a = ap.parse_args()
 
@@ -59,6 +61,8 @@ def main():
 
     if a.cmd == "start":
         payload.update({"host": a.args[0] if a.args else "", "port": 5000})
+        if a.codec:
+            payload["codec"] = a.codec
     elif a.cmd == "quality":
         payload["quality"] = a.args[0] if a.args else "720p"
     elif a.cmd == "bitrate":

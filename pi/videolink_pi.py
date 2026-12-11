@@ -10,6 +10,9 @@ VideoLink 树莓派被控端（source / "drone" 侧）。
   控制   UDP 5001   {"p":"<json>","sig":"<hmac-sha256(配对码, p)>"}，seq 去重 + 失败封禁
   遥测   UDP 5002   每秒一条 {"type":"tele",...}，字段与手机端一致（电池/GPS 用占位）
 
+传输默认由 ffmpeg 直接发 RTP（--rtp-direct）：编码完一帧立刻发，少一帧打包缓冲。
+JPEG 直出（--codec jpeg）是实验模式，OV5640 的 JPEG 编码器较慢，默认不用。
+
 编码优先走硬件：
   * CSI 摄像头  -> rpicam-vid --codec h264（V4L2 硬编）
   * USB 采集卡  -> ffmpeg h264_v4l2m2m（失败自动回退 libx264）
@@ -28,6 +31,7 @@ import os
 import random
 import re
 import select
+import signal
 import socket
 import struct
 import subprocess
@@ -39,6 +43,7 @@ from pathlib import Path
 LOG = logging.getLogger("videolink")
 
 RTP_PT = 96
+RTP_PT_JPEG = 26            # JPEG 直出（自定义分片：4 字节偏移 + 数据）
 MAX_PAYLOAD = 1200          # 与手机端一致：1200 字节负载，超过则 FU-A 分片
 ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
@@ -58,6 +63,11 @@ BITRATE_CHOICES = [1_200_000, 1_500_000, 2_000_000, 2_500_000, 3_000_000,
                    4_000_000, 6_000_000, 8_000_000, 10_000_000]
 BPS_MIN, BPS_MAX = 200_000, 20_000_000
 
+# x264 低延迟参数：repeat-headers 让每个 IDR 都带 SPS/PPS（ffmpeg 直发 RTP 时
+# 控制端中途加入/丢包后能立刻恢复）；其余项和 -tune zerolatency 一致，显式写出来。
+X264_LOW_LATENCY = ("repeat-headers=1:rc-lookahead=0:sync-lookahead=0:"
+                    "bframes=0:sliced-threads=1")
+
 # 设备档位：不同板子的编码能力差别很大，用 --profile 切换。
 #   orangepi: Orange Pi Zero Plus2（全志 H5）+ OV5640 CSI 摄像头
 #     * H5 没有硬件 H.264 编码器，只能 libx264 软编（4×A53 @1GHz）
@@ -74,6 +84,8 @@ PROFILES = {
         "source": "v4l2:/dev/video0",
         "input_format": "uyvy422",
         "media_fmt": "UYVY8_2X8",
+        "mjpeg_helper": "/opt/videolink-pi/videolink_mjpeg",
+        "rtp_direct": True,
         "default_quality": "480p",
     },
 }
@@ -338,6 +350,121 @@ class RtpSender:
             pass
 
 
+class JpegSender:
+    """
+    JPEG 直出：RTP PT=26，负载 = 4 字节大端分片偏移 + JPEG 数据。
+
+    不用 RFC 2435 的 8 字节头（type/Q/宽高）是因为两端都是我们自己的程序，
+    偏移式分片更简单，也方便控制端按 offset 校验乱序/丢包。
+    marker 标在一帧的最后一个分片上。
+    """
+
+    MAX_CHUNK = 1200
+
+    def __init__(self, host: str, port: int):
+        self.addr = (host, port)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
+        except OSError:
+            pass
+        try:
+            self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0x10)
+        except OSError:
+            pass
+        self.ssrc = random.getrandbits(32)
+        self.seq = random.getrandbits(16)
+        self.ts = random.getrandbits(32)
+        self.t_last = time.monotonic()
+        self.frames = 0
+        self.bytes = 0
+
+    def send_frame(self, jpeg: bytes):
+        if not jpeg:
+            return
+        now = time.monotonic()
+        self.ts = (self.ts + max(1, int((now - self.t_last) * 90000))) & 0xFFFFFFFF
+        self.t_last = now
+        total = len(jpeg)
+        off = 0
+        while off < total:
+            n = min(self.MAX_CHUNK, total - off)
+            end = off + n
+            pkt = (self._header(end >= total) + struct.pack("!I", off)
+                   + jpeg[off:end])
+            self._send(pkt)
+            off = end
+        self.frames += 1
+
+    def _header(self, marker: bool) -> bytes:
+        self.seq = (self.seq + 1) & 0xFFFF
+        return struct.pack("!BBHII", 0x80, (0x80 if marker else 0) | RTP_PT_JPEG,
+                           self.seq, self.ts, self.ssrc)
+
+    def _send(self, pkt: bytes):
+        try:
+            self.sock.sendto(pkt, self.addr)
+            self.bytes += len(pkt)
+        except OSError as exc:
+            LOG.debug("jpeg rtp send failed: %s", exc)
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class JpegReader:
+    """读 videolink_mjpeg 的 [4 字节长度][JPEG] 流。"""
+
+    MAX_FRAME = 8 << 20
+
+    def __init__(self):
+        self.buf = bytearray()
+
+    def feed(self, data: bytes):
+        self.buf += data
+        out = []
+        while len(self.buf) >= 4:
+            n = struct.unpack("!I", self.buf[:4])[0]
+            if n < 4 or n > self.MAX_FRAME:
+                del self.buf[:4]              # 流错位，丢掉一个长度字重同步
+                continue
+            if len(self.buf) < 4 + n:
+                break
+            out.append(bytes(self.buf[4:4 + n]))
+            del self.buf[:4 + n]
+        return out
+
+
+class JpegSplitter:
+    """ffmpeg -f mjpeg 的兜底解析：按 SOI/EOI 拆帧。"""
+
+    def __init__(self):
+        self.buf = bytearray()
+
+    def feed(self, data: bytes):
+        self.buf += data
+        out = []
+        while True:
+            soi = self.buf.find(b"\xff\xd8")
+            if soi < 0:
+                if len(self.buf) > 1:
+                    del self.buf[:-1]
+                break
+            if soi:
+                del self.buf[:soi]
+            eoi = self.buf.find(b"\xff\xd9", 2)
+            if eoi < 0:
+                if len(self.buf) > JpegReader.MAX_FRAME:
+                    self.buf.clear()
+                break
+            out.append(bytes(self.buf[:eoi + 2]))
+            del self.buf[:eoi + 2]
+        return out
+
+
 # --------------------------------------------------------------------------- #
 # 编码管线
 # --------------------------------------------------------------------------- #
@@ -380,7 +507,8 @@ def set_sensor_format(media_dev: str, media_fmt: str, w: int, h: int):
 
 
 def build_command(source: str, quality: str, bps: int, fps: int, sw_uvc: bool,
-                  denoise: str = "cdn_off", input_format: str = "mjpeg"):
+                  denoise: str = "cdn_off", input_format: str = "mjpeg",
+                  x264_params: str = X264_LOW_LATENCY):
     w, h, default_fps = SIZES[quality]
     fps = fps or default_fps
 
@@ -411,6 +539,7 @@ def build_command(source: str, quality: str, bps: int, fps: int, sw_uvc: bool,
                 "-video_size", f"{cap_w}x{cap_h}", "-framerate", str(fps), "-i", dev,
                 "-vf", vf,
                 "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+                "-x264-params", x264_params,
                 "-profile:v", "baseline", "-g", str(max(1, fps)),
                 "-b:v", str(bps), "-maxrate", str(int(bps * 1.2)),
                 "-bufsize", str(bps),
@@ -426,6 +555,7 @@ def build_command(source: str, quality: str, bps: int, fps: int, sw_uvc: bool,
             return head + ["-c:v", "h264_v4l2m2m", "-b:v", str(bps), "-g", str(fps),
                            "-bf", "0", "-flush_packets", "1", "-f", "h264", "pipe:1"]
         return head + ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+                       "-x264-params", x264_params,
                        "-profile:v", "baseline", "-g", str(fps), "-b:v", str(bps),
                        "-flush_packets", "1", "-f", "h264", "pipe:1"]
 
@@ -433,8 +563,25 @@ def build_command(source: str, quality: str, bps: int, fps: int, sw_uvc: bool,
     return ["ffmpeg", "-hide_banner", "-loglevel", "error", "-re", "-f", "lavfi",
             "-i", f"testsrc2=size={w}x{h}:rate={fps}",
             "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+            "-x264-params", x264_params,
             "-profile:v", "baseline", "-g", str(fps), "-b:v", str(bps),
             "-flush_packets", "1", "-f", "h264", "pipe:1"]
+
+
+def build_jpeg_command(source: str, quality: str, fps: int):
+    """兜底：没有 videolink_mjpeg 时用 ffmpeg 的 MJPEG 直通（带 padding）。"""
+    w, h, default_fps = SIZES[quality]
+    fps = fps or default_fps
+    if source == "test":
+        return ["ffmpeg", "-hide_banner", "-loglevel", "error", "-re", "-f", "lavfi",
+                "-i", f"testsrc2=size={w}x{h}:rate={fps}",
+                "-c:v", "mjpeg", "-q:v", "5", "-f", "mjpeg", "pipe:1"]
+    dev = source.split(":", 1)[1] if source.startswith("v4l2:") else "/dev/video0"
+    return ["ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-fflags", "nobuffer", "-flags", "low_delay",
+            "-f", "v4l2", "-input_format", "mjpeg",
+            "-video_size", f"{w}x{h}", "-framerate", str(fps), "-i", dev,
+            "-c:v", "copy", "-f", "mjpeg", "pipe:1"]
 
 
 def detect_source() -> str:
@@ -481,7 +628,8 @@ class Streamer:
     def __init__(self, source: str, quality: str, fps: int, bps: int,
                  live_bitrate: str = "down", denoise: str = "cdn_off",
                  input_format: str = "mjpeg", media_dev: str = "/dev/media0",
-                 media_fmt: str = ""):
+                 media_fmt: str = "", codec: str = "h264",
+                 mjpeg_helper: str = "", rtp_direct: bool = False):
         self.source = source
         self.live_bitrate = live_bitrate
         self.cfg_denoise = denoise
@@ -491,6 +639,9 @@ class Streamer:
         self.input_format = input_format or "mjpeg"
         self.media_dev = media_dev
         self.media_fmt = media_fmt
+        self.codec = codec if codec in ("h264", "jpeg") else "h264"
+        self.mjpeg_helper = mjpeg_helper
+        self.rtp_direct = rtp_direct
         self.host = None
         self.port = 5000
         self.tcp = False
@@ -517,25 +668,30 @@ class Streamer:
         if not self._thread.is_alive():
             self._thread.start()
 
-    def begin(self, host: str, port: int, quality: str, tcp: bool, bps: int = 0):
+    def begin(self, host: str, port: int, quality: str, tcp: bool, bps: int = 0,
+              codec: str = ""):
         port = int(port or 5000)
         with self._lock:
             # 控制端在等首帧时会连续重发 start；参数没变就别重启编码器，
             # 否则每次重启都会推迟首帧，反过来触发更多 start。
             if (self.streaming and host == self.host and port == self.port
-                    and bool(tcp) == self.tcp and quality == self.quality):
+                    and bool(tcp) == self.tcp and quality == self.quality
+                    and (not codec or codec == self.codec)):
                 LOG.debug("start ignored: already streaming %s -> %s:%s",
                           quality, host, port)
                 return
             self.host, self.port, self.tcp = host, port, bool(tcp)
             if quality in SIZES:
                 self.quality = quality
+            if codec in ("h264", "jpeg"):
+                self.codec = codec
             # 每次「重新连上」都回到该档位默认码率：
             # ABR 降下去之后不会再升（升码率要重启编码器），重连是唯一的恢复点。
             self.bps = DEFAULT_BPS[self.quality]
             if bps > 0:
                 self.bps = max(BPS_MIN, min(BPS_MAX, int(bps)))
-        LOG.info("start streaming to %s:%s quality=%s bps=%s", host, port, self.quality, self.bps)
+        LOG.info("start streaming to %s:%s quality=%s codec=%s bps=%s",
+                 host, port, self.quality, self.codec, self.bps)
         self._wake.set()
 
     def end(self):
@@ -560,6 +716,9 @@ class Streamer:
         升码率只在下次自然重启（换画质/重连）时生效。
         控制端手动选码率时带 force=true，立即生效。
         """
+        if self.codec == "jpeg":
+            LOG.debug("bitrate %d ignored (jpeg direct has no encoder)", bps)
+            return
         bps = max(BPS_MIN, min(BPS_MAX, int(bps)))
         with self._lock:
             cur = self.bps
@@ -586,6 +745,10 @@ class Streamer:
         self._stop.set()
         self._wake.set()
 
+    def join(self, timeout: float = 6.0):
+        if self._thread.is_alive():
+            self._thread.join(timeout)
+
     # -- 工作线程 ---------------------------------------------------------- #
 
     def _run(self):
@@ -593,14 +756,14 @@ class Streamer:
             with self._lock:
                 host, port, tcp = self.host, self.port, self.tcp
                 quality, bps = self.quality, self.bps
-                source = self.source
+                source, codec = self.source, self.codec
             if not host:
                 self._wake.wait(0.25)
                 self._wake.clear()
                 continue
             self._wake.clear()
             try:
-                self._pump(host, port, tcp, quality, bps, source)
+                self._pump(host, port, tcp, quality, bps, source, codec)
             except Exception as exc:                      # 不要让线程死掉
                 LOG.exception("pipeline error: %s", exc)
                 self._wake.wait(1.0)
@@ -609,12 +772,35 @@ class Streamer:
                 self._kill_proc()
                 self._close_tcp()
 
-    def _pump(self, host, port, tcp, quality, bps, source):
+    def _pump(self, host, port, tcp, quality, bps, source, codec):
         if source.startswith("v4l2:") and self.media_fmt:
             cap_w, cap_h = capture_size(quality)
-            set_sensor_format(self.media_dev, self.media_fmt, cap_w, cap_h)
+            fmt = "JPEG_1X8" if codec == "jpeg" else self.media_fmt
+            set_sensor_format(self.media_dev, fmt, cap_w, cap_h)
+        if codec == "jpeg":
+            self._pump_jpeg(host, port, quality, source)
+            return
+        x264p = X264_LOW_LATENCY
+        if self.rtp_direct and not tcp:
+            x264p += ":slice-max-size=1000"
         cmd = build_command(source, quality, bps, self.fps, self.sw_uvc,
-                            self.cfg_denoise, self.input_format)
+                            self.cfg_denoise, self.input_format, x264p)
+        direct = False
+        if (self.rtp_direct and not tcp
+                and (source.startswith("v4l2:") or source == "test")
+                and cmd[-3:] == ["-f", "h264", "pipe:1"]):
+            # 让 ffmpeg 直接打包 RTP：编码完一帧就发，不再等下一帧的第一个
+            # slice 来收尾（我们自己的打包器会多压一帧，30fps 下约 33ms）。
+            # h264_mode0 关掉 STAP-A（控制端不认），配合 slice-max-size=1000
+            # 保证每个 NAL 都能单独放进一个包，不做 FU-A、不触发 IP 分片。
+            cmd = cmd[:-3] + [
+                "-vsync", "0",
+                "-f", "rtp", "-payload_type", "96", "-rtpflags", "h264_mode0",
+                "-ssrc", str(random.getrandbits(32)),
+                f"rtp://{host}:{port}?pkt_size=1200",
+                "-progress", "pipe:1", "-nostats",
+            ]
+            direct = True
         LOG.info("encoder: %s", " ".join(cmd))
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -624,6 +810,9 @@ class Streamer:
             return
 
         self._proc = proc
+        if direct:
+            self._pump_direct(proc, host, port, quality)
+            return
         sender = None if tcp else RtpSender(host, port, self.fps or SIZES[quality][2])
         if tcp:
             try:
@@ -685,6 +874,103 @@ class Streamer:
             if sender:
                 sender.close()
 
+    def _pump_direct(self, proc, host, port, quality):
+        """ffmpeg 直接发 RTP：只读 -progress 的 frame/total_size 做遥测。"""
+        base_frames, base_bytes = self.frames, self.bytes
+
+        def read_progress():
+            try:
+                for raw in proc.stdout:
+                    line = raw.decode("utf-8", "replace").strip()
+                    if line.startswith("frame="):
+                        try:
+                            self.frames = base_frames + int(line[6:])
+                        except ValueError:
+                            pass
+                    elif line.startswith("total_size="):
+                        try:
+                            self.bytes = base_bytes + int(line[11:])
+                        except ValueError:
+                            pass
+                    elif line.startswith("progress=end"):
+                        break
+            except Exception:
+                pass
+
+        threading.Thread(target=read_progress, name="progress", daemon=True).start()
+        self.streaming = True
+        self.last_frame_at = time.time()
+        LOG.info("streaming %s -> %s:%s (rtp direct)", quality, host, port)
+        while not self._stop.is_set() and not self._wake.is_set():
+            if proc.poll() is not None:
+                LOG.warning("ffmpeg rtp exited (%s)", proc.returncode)
+                break
+            time.sleep(0.2)
+        if proc.poll() not in (None, 0):
+            try:
+                err = proc.stderr.read(2000).decode("utf-8", "replace").strip()
+            except Exception:
+                err = ""
+            if err:
+                LOG.warning("ffmpeg rtp error: %s", err[-300:])
+
+    def _pump_jpeg(self, host, port, quality, source):
+        w, h, default_fps = SIZES[quality]
+        fps = self.fps or default_fps
+        if (self.mjpeg_helper and source.startswith("v4l2:")
+                and os.path.exists(self.mjpeg_helper)):
+            cmd = [self.mjpeg_helper, str(w), str(h), str(fps)]
+            reader = JpegReader()
+        else:
+            cmd = build_jpeg_command(source, quality, fps)
+            reader = JpegSplitter()
+        LOG.info("jpeg source: %s", " ".join(cmd))
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except FileNotFoundError as exc:
+            LOG.error("jpeg capture missing: %s", exc)
+            self._wake.wait(3.0)
+            return
+
+        self._proc = proc
+        sender = JpegSender(host, port)
+        last_data = time.monotonic()
+        self.streaming = True
+        self.last_frame_at = time.time()
+        LOG.info("streaming %s jpeg -> %s:%s", quality, host, port)
+
+        try:
+            fd = proc.stdout.fileno()
+            while not self._stop.is_set() and not self._wake.is_set():
+                ready, _, _ = select.select([fd], [], [], 0.2)
+                if not ready:
+                    if proc.poll() is not None:
+                        LOG.warning("jpeg capture exited (%s)", proc.returncode)
+                        break
+                    if time.monotonic() - last_data > 5.0:
+                        LOG.warning("no jpeg data for 5s, restarting capture")
+                        break
+                    continue
+
+                data = os.read(fd, 1 << 16)
+                if not data:
+                    break
+                last_data = time.monotonic()
+                for jpeg in reader.feed(data):
+                    sender.send_frame(jpeg)
+                    self.frames += 1
+                    self.last_frame_at = time.time()
+                if sender.bytes:
+                    self.bytes += sender.bytes
+                    sender.bytes = 0
+
+            if proc.poll() not in (None, 0):
+                err = proc.stderr.read(2000).decode("utf-8", "replace").strip()
+                if err:
+                    LOG.warning("jpeg capture error: %s", err[-300:])
+        finally:
+            sender.close()
+
     def _emit(self, nals, sender):
         now = time.time()
         gap = now - (self._last_emit_at or now)
@@ -713,9 +999,17 @@ class Streamer:
         proc, self._proc = self._proc, None
         if proc is None:
             return
+        # 先 SIGTERM 让 ffmpeg / videolink_mjpeg 正常关闭 V4L2。
+        # 直接 SIGKILL 会把 sun6i_csi 留在半开状态，严重时触发看门狗重启。
         try:
-            proc.kill()
-            proc.wait(timeout=2)
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    LOG.warning("encoder did not exit on SIGTERM, killing")
+                    proc.kill()
+                    proc.wait(timeout=2)
         except Exception:
             pass
         try:
@@ -949,7 +1243,10 @@ class App:
                                  cfg.live_bitrate, cfg.denoise,
                                  cfg.input_format or PROFILE.get("input_format", "mjpeg"),
                                  cfg.media_dev,
-                                 cfg.media_fmt or PROFILE.get("media_fmt", ""))
+                                 cfg.media_fmt or PROFILE.get("media_fmt", ""),
+                                 cfg.codec,
+                                 cfg.mjpeg_helper or PROFILE.get("mjpeg_helper", ""),
+                                 cfg.rtp_direct)
         self.telemetry = Telemetry(self.streamer, self.mode)
         self.control = ControlServer(self, cfg.ctrl_port)
         self._cmd_sock = None
@@ -959,7 +1256,7 @@ class App:
 
     def run(self):
         LOG.info("pairing code: %s", self.pairing.display)
-        LOG.info("source: %s", self.source)
+        LOG.info("source: %s codec: %s", self.source, self.streamer.codec)
         self.streamer.start()
         self.telemetry.start()
         self.control.start()
@@ -968,15 +1265,29 @@ class App:
             self.streamer.begin(self.cfg.host, self.cfg.stream_port,
                                 self.cfg.quality, False)
 
+        # systemd stop 默认直接 SIGTERM。这里自己收尾，先让编码器/采集进程
+        # 正常关闭 V4L2，否则 sun6i_csi 可能挂住并触发看门狗重启。
+        stop = threading.Event()
+
+        def on_signal(signum, _frame):
+            LOG.info("signal %s, shutting down", signum)
+            stop.set()
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                signal.signal(sig, on_signal)
+            except (ValueError, OSError):
+                pass
+
         try:
-            while True:
-                time.sleep(1.0)
-        except KeyboardInterrupt:
-            LOG.info("bye")
+            while not stop.wait(1.0):
+                pass
         finally:
+            LOG.info("bye")
             self.control.close()
             self.telemetry.close()
             self.streamer.close()
+            self.streamer.join(6.0)
 
     # -- 自动配对 ---------------------------------------------------------- #
 
@@ -1015,6 +1326,7 @@ class App:
                  "bps": DEFAULT_BPS[q]} for q, wh in SIZES.items()
             ],
             "bitrates": BITRATE_CHOICES,
+            "codecs": ["h264", "jpeg"],
             "status": self.status_text(),
         })
 
@@ -1035,6 +1347,8 @@ class App:
                  "bps": DEFAULT_BPS[q]} for q, wh in SIZES.items()
             ],
             "bitrates": BITRATE_CHOICES,
+            "codecs": ["h264", "jpeg"],
+            "codec": self.streamer.codec,
             # 方便外部算真实帧率/码率：隔几秒取两次做差
             "frames": self.streamer.frames,
             "bytes": self.streamer.bytes,
@@ -1061,8 +1375,9 @@ class App:
                 host = addr[0]
             port = int(payload.get("port") or self.cfg.stream_port)
             quality = payload.get("quality") or self.streamer.quality
+            codec = str(payload.get("codec") or "")
             self.streamer.begin(host, port, quality, bool(payload.get("tcp")),
-                                int(payload.get("bps") or 0))
+                                int(payload.get("bps") or 0), codec)
             self.control._reply(addr, self.status_obj())
 
         elif cmd == "stop":
@@ -1157,6 +1472,16 @@ def main(argv=None):
     ap.add_argument("--state-dir", default="/var/lib/videolink-pi")
     ap.add_argument("--mode", default="car", choices=["car", "drone"],
                     help="被控端自己的模式，控制端只负责显示（默认 car）")
+    ap.add_argument("--codec", default=PROFILE.get("default_codec", "h264"),
+                    choices=["h264", "jpeg"],
+                    help="h264=编码后推流；jpeg=摄像头 JPEG 直出（低延迟，控制端需支持）")
+    ap.add_argument("--mjpeg-helper", default=PROFILE.get("mjpeg_helper", ""),
+                    help="videolink_mjpeg 可执行文件，JPEG 直出时用它读 V4L2")
+    ap.add_argument("--rtp-direct", dest="rtp_direct", action="store_true",
+                    default=PROFILE.get("rtp_direct", False),
+                    help="H.264 由 ffmpeg 直接发 RTP（少一帧打包延迟，仅 UDP）")
+    ap.add_argument("--no-rtp-direct", dest="rtp_direct", action="store_false",
+                    help="关闭 ffmpeg 直发 RTP，回到 Python 打包")
     ap.add_argument("--pair-window", type=int, default=900,
                     help="开机后多少秒内允许免配对码自动配对（默认 900）")
     ap.add_argument("--live-bitrate", default="down", choices=["off", "down", "on"],
