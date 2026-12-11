@@ -796,7 +796,7 @@ class Streamer:
             cmd = cmd[:-3] + [
                 "-vsync", "0",
                 "-f", "rtp", "-payload_type", "96", "-rtpflags", "h264_mode0",
-                "-ssrc", str(random.getrandbits(32)),
+                "-ssrc", str(random.getrandbits(31)),
                 f"rtp://{host}:{port}?pkt_size=1200",
                 "-progress", "pipe:1", "-nostats",
             ]

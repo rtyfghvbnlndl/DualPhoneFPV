@@ -1,5 +1,6 @@
 package dev.opencode.videolink
 
+import android.os.SystemClock
 import android.util.Log
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -65,7 +66,11 @@ class H264Sender(host: String, private val port: Int, private val tcp: Boolean) 
                 Log.w(TAG, "tcp send failed: ${e.message}")
             }
         } else {
-            val ts = ((ptsUs * 9) / 100).toInt()
+            // RTP 时间戳用墙钟采集时刻（与 Orange Pi 端一致）：
+            // ptsUs 是 uptime 微秒，换算回采集时的墙钟，控制端据此计算真实端到端时延
+            val captureWallMs = System.currentTimeMillis() -
+                (SystemClock.uptimeMillis() * 1000L - ptsUs) / 1000L
+            val ts = (captureWallMs * 90L).toInt()
             try {
                 for (i in nals.indices) {
                     sendNal(nals[i], ts, i == nals.lastIndex)
