@@ -756,12 +756,14 @@ class Streamer:
         LOG.info("start streaming to %s:%s quality=%s codec=%s bps=%s",
                  host, port, self.quality, self.codec, self.bps)
         self._wake.set()
+        self._interrupt()
 
     def end(self):
         with self._lock:
             self.host = None
         self.streaming = False
         self._wake.set()
+        self._interrupt()
 
     def set_quality(self, quality: str):
         if quality not in SIZES:
@@ -770,6 +772,7 @@ class Streamer:
             self.quality = quality
             self.bps = DEFAULT_BPS[quality]
         self._wake.set()
+        self._interrupt()
 
     def set_bitrate(self, bps: int, force: bool = False):
         """
@@ -806,6 +809,18 @@ class Streamer:
             self._bps_at = time.monotonic()
         LOG.info("bitrate -> %d (restart encoder)", bps)
         self._wake.set()
+        self._interrupt()
+
+    def _interrupt(self):
+        """让阻塞在 read_exact() 的编码器退出。begin/end/换画质/停流都要用：
+        只 set _wake 不够——读不到下一帧时线程会一直卡在管道上，旧进程
+        还会占着 CMA/V4L2，下一次 start 就分配不到内存。"""
+        proc = self._proc
+        if proc is not None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
 
     def close(self):
         self._stop.set()
@@ -813,12 +828,7 @@ class Streamer:
         # read_exact() 可能正阻塞在编码器 stdout 上；先杀掉编码器让它返回 EOF，
         # 否则 systemd stop 会一直等到 join 超时。raw(ffmpeg) 由 _pump 的
         # finally 正常 terminate，避免把 sun6i_csi 留在半开状态。
-        proc = self._proc
-        if proc is not None:
-            try:
-                proc.kill()
-            except Exception:
-                pass
+        self._interrupt()
 
     def join(self, timeout: float = 6.0):
         if self._thread.is_alive():
