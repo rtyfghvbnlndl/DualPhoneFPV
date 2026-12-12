@@ -212,6 +212,53 @@ OV5640 自带 JPEG 编码，理论上可以跳过 H.264 软编。设备端已经
 才能看（当前 App 1.2 只解 H.264）。启动参数：`--codec jpeg`，或在 `start` 命令里带
 `"codec":"jpeg"`。
 
+## 硬件编码：Orange Pi H5 的 VE（`--codec hw`）
+
+H5 的 Video Engine 本身带硬件 H.264 编码器，只是 Orange Pi 官方镜像没带驱动和
+用户态库。补上以后既省 CPU 又降延迟：
+
+| 档位 | 每帧编码 | 实测帧率 | 码率 |
+|---|---:|---:|---:|
+| 640x480 | ~2 ms | 30 fps（采集上限） | ~4.3 Mbit/s |
+| 1280x720 | ~6 ms | 25–28 fps（采集上限） | ~4.5 Mbit/s |
+
+整机 CPU（4×A53）：软编 720p 需要 300% 以上，硬编只要 ~70%（主要花在
+UYVY→YUV420 转换和打包上）。
+
+### 需要三样东西
+
+1. **内核驱动**：`cedar_ve` + `ion_shim`（提供 `/dev/cedar_dev`、`/dev/ion`）。
+   见 [cedar-ve-h5-h264-encoder-orangepi](https://github.com/rtyfghvbnlndl/cedar-ve-h5-h264-encoder-orangepi)，
+   按那边的说明编译加载；本仓库不重复分发。
+2. **Allwinner 用户态编码库**：`libvencoder.so` 等（专有，不随本仓库分发），
+   按那个仓库 `docs/USERSPACE.md` 获取。
+3. **`videolink_hwenc`**：从 Allwinner `EncoderTest.c` 改的管道过滤器，读 stdin
+   的 YU12 帧，输出 `[u32 小端长度][Annex-B]` 记录流（第一条是 SPS/PPS，
+   之后每帧一条）。改动只有输出分帧和 stdout 重定向，源码不随仓库分发。
+
+### 部署
+
+```sh
+sudo mkdir -p /opt/videolink-pi/hwenc/lib
+sudo cp videolink_hwenc /opt/videolink-pi/hwenc/
+sudo cp libvencoder.so libVE.so libMemAdapter.so libcdc_base.so /opt/videolink-pi/hwenc/lib/
+# 驱动开机自动加载（模块顺序：ion 在前）
+sudo cp ion_shim.ko cedar_ve.ko /lib/modules/$(uname -r)/extra/ && sudo depmod -a
+printf "ion_shim\ncedar_ve\n" | sudo tee /etc/modules-load.d/videolink-ve.conf
+```
+
+`orangepi` profile 默认 `codec=hw`；`/opt/videolink-pi/hwenc/videolink_hwenc`
+不存在时自动回落到 libx264。也可显式指定：
+
+```sh
+vl_ctl.py -H <host> -t <token> start          # 默认档位
+python3 videolink_pi.py --profile orangepi --codec hw   # 手动跑
+python3 videolink_pi.py --profile orangepi --codec h264 # 强制软编
+```
+
+注意：Allwinner 编码器的码率由它自己的配置决定（约 4 Mbit/s），
+控制端的 ABR/码率指令在 `hw` 模式下会被忽略（日志里会写）。
+
 ## 优雅退出与 CSI 驱动
 
 之前 `systemctl stop` 会直接把 ffmpeg `SIGKILL`，`sun6i_csi` 有时会卡在半开状态，

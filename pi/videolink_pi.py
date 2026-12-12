@@ -70,16 +70,18 @@ X264_LOW_LATENCY = ("repeat-headers=1:rc-lookahead=0:sync-lookahead=0:"
 
 # 设备档位：不同板子的编码能力差别很大，用 --profile 切换。
 #   orangepi: Orange Pi Zero Plus2（全志 H5）+ OV5640 CSI 摄像头
-#     * H5 没有硬件 H.264 编码器，只能 libx264 软编（4×A53 @1GHz）
+#     * H5 的 VE 有硬件 H.264 编码器：cedar_ve 驱动 + Allwinner libvencoder，
+#       720p 每帧约 6ms（CPU 占用很小）。装好后默认 codec=hw；
+#       videolink_hwenc 缺失时自动回落到 libx264 软编。
 #     * OV5640 只支持 640x480 / 1280x720 / 1920x1080 等固定尺寸，
 #       854x480、960x540 这类尺寸 sensor 会直接 EINVAL
-#     * 实测 640x480 采集稳定 30fps（编码约 27fps）；1280x720 只有 ~12fps
+#     * 实测 640x480 采集稳定 30fps；1280x720 软编只有 ~12fps，硬编可达 ~28fps
 PROFILES = {
     "default": {},
     "orangepi": {
-        "sizes": {"720p": (1280, 720, 12),
+        "sizes": {"720p": (1280, 720, 30),
                   "480p": (640, 480, 30)},
-        "bps": {"720p": 3_000_000, "480p": 1_500_000},
+        "bps": {"720p": 4_000_000, "480p": 1_500_000},
         "bitrates": [800_000, 1_000_000, 1_500_000, 2_000_000, 2_500_000, 3_000_000],
         "source": "v4l2:/dev/video0",
         "input_format": "uyvy422",
@@ -87,6 +89,9 @@ PROFILES = {
         "mjpeg_helper": "/opt/videolink-pi/videolink_mjpeg",
         "rtp_direct": True,
         "default_quality": "480p",
+        "default_codec": "hw",
+        "hwenc_bin": "/opt/videolink-pi/hwenc/videolink_hwenc",
+        "hwenc_dir": "/opt/videolink-pi/hwenc",
     },
 }
 PROFILE = {}
@@ -279,6 +284,32 @@ class AuBuilder:
 # --------------------------------------------------------------------------- #
 # RTP 发送
 # --------------------------------------------------------------------------- #
+
+def split_annexb(payload: bytes):
+    """把一段以起始码分隔的 Annex-B 数据拆成 NAL 列表（不含起始码）。"""
+    out = []
+    i = payload.find(b"\x00\x00\x01")
+    while i >= 0:
+        start = i + 3
+        j = payload.find(b"\x00\x00\x01", start)
+        nal = payload[start:j] if j >= 0 else payload[start:]
+        nal = nal.lstrip(b"\x00")
+        if nal:
+            out.append(nal)
+        i = j
+    return out
+
+
+def read_exact(fd: int, n: int):
+    """从管道读满 n 字节；对端关闭返回 None。"""
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = os.read(fd, n - len(buf))
+        if not chunk:
+            return None
+        buf += chunk
+    return bytes(buf)
+
 
 class RtpSender:
     """RFC 6184：单 NAL / FU-A，12 字节头，marker 标在访问单元最后一个包上。"""
@@ -629,7 +660,8 @@ class Streamer:
                  live_bitrate: str = "down", denoise: str = "cdn_off",
                  input_format: str = "mjpeg", media_dev: str = "/dev/media0",
                  media_fmt: str = "", codec: str = "h264",
-                 mjpeg_helper: str = "", rtp_direct: bool = False):
+                 mjpeg_helper: str = "", rtp_direct: bool = False,
+                 hwenc_bin: str = "", hwenc_dir: str = ""):
         self.source = source
         self.live_bitrate = live_bitrate
         self.cfg_denoise = denoise
@@ -639,9 +671,17 @@ class Streamer:
         self.input_format = input_format or "mjpeg"
         self.media_dev = media_dev
         self.media_fmt = media_fmt
-        self.codec = codec if codec in ("h264", "jpeg") else "h264"
         self.mjpeg_helper = mjpeg_helper
         self.rtp_direct = rtp_direct
+        self.hwenc_bin = hwenc_bin or PROFILE.get("hwenc_bin", "")
+        self.hwenc_dir = hwenc_dir or PROFILE.get("hwenc_dir", "")
+        if codec not in ("h264", "jpeg", "hw"):
+            codec = "h264"
+        # 硬件编码器缺失时自动回落，避免整条流起不来
+        if codec == "hw" and not (self.hwenc_bin and os.path.exists(self.hwenc_bin)):
+            LOG.warning("hw encoder missing (%s), fallback to libx264", self.hwenc_bin)
+            codec = "h264"
+        self.codec = codec
         self.host = None
         self.port = 5000
         self.tcp = False
@@ -685,6 +725,8 @@ class Streamer:
                 self.quality = quality
             if codec in ("h264", "jpeg"):
                 self.codec = codec
+            elif codec == "hw" and os.path.exists(self.hwenc_bin):
+                self.codec = "hw"
             # 每次「重新连上」都回到该档位默认码率：
             # ABR 降下去之后不会再升（升码率要重启编码器），重连是唯一的恢复点。
             self.bps = DEFAULT_BPS[self.quality]
@@ -718,6 +760,9 @@ class Streamer:
         """
         if self.codec == "jpeg":
             LOG.debug("bitrate %d ignored (jpeg direct has no encoder)", bps)
+            return
+        if self.codec == "hw":
+            LOG.debug("bitrate %d ignored (hw encoder has fixed bitrate)", bps)
             return
         bps = max(BPS_MIN, min(BPS_MAX, int(bps)))
         with self._lock:
@@ -779,6 +824,9 @@ class Streamer:
             set_sensor_format(self.media_dev, fmt, cap_w, cap_h)
         if codec == "jpeg":
             self._pump_jpeg(host, port, quality, source)
+            return
+        if codec == "hw":
+            self._pump_hw(host, port, quality, source)
             return
         x264p = X264_LOW_LATENCY
         if self.rtp_direct and not tcp:
@@ -873,6 +921,94 @@ class Streamer:
         finally:
             if sender:
                 sender.close()
+
+    def _pump_hw(self, host, port, quality, source):
+        """H5 VE 硬编：ffmpeg 只做采集 + YUYV->YUV420，videolink_hwenc 出帧。
+
+        videolink_hwenc 输出的是 [u32 长度][Annex-B] 记录流：第一条是 SPS/PPS，
+        之后每帧一条。打包器拿到完整帧立刻发，不用等下一帧起始码（省 33ms）。
+        AVC 编码器整帧一个 slice，所以每帧恰好一个 VCL NAL，标记位直接打上。
+        """
+        w, h, fps = SIZES[quality]
+        fps = fps or self.fps or 30
+        cap_w, cap_h = capture_size(quality)
+        dev = source.split(":", 1)[1] if source.startswith("v4l2:") else "/dev/video0"
+        raw_cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-f", "v4l2", "-input_format", self.input_format or "uyvy422",
+            "-video_size", "%dx%d" % (cap_w, cap_h), "-framerate", str(fps),
+            "-i", dev,
+            "-vf", "copy,format=yuv420p",
+            "-f", "rawvideo", "-pix_fmt", "yuv420p", "-",
+        ]
+        enc_cmd = [self.hwenc_bin, "-f", "0", "-s", str(h), "-d", str(h),
+                   "-n", "100000000"]
+        env = dict(os.environ)
+        libdir = os.path.join(self.hwenc_dir, "lib")
+        if os.path.isdir(libdir):
+            env["LD_LIBRARY_PATH"] = libdir + (":" + env["LD_LIBRARY_PATH"]
+                                               if env.get("LD_LIBRARY_PATH") else "")
+        LOG.info("hw encoder: %s | %s", " ".join(raw_cmd), " ".join(enc_cmd))
+        raw = subprocess.Popen(raw_cmd, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL)
+        try:
+            enc = subprocess.Popen(enc_cmd, stdin=raw.stdout,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   cwd=self.hwenc_dir, env=env)
+        except OSError as exc:
+            LOG.error("hw encoder spawn failed: %s", exc)
+            raw.kill()
+            self._wake.wait(3.0)
+            return
+        raw.stdout.close()
+        self._proc = enc
+        sender = RtpSender(host, port, fps)
+        sps = pps = None
+        self.streaming = True
+        self.last_frame_at = time.time()
+        LOG.info("streaming %s -> %s:%s (hw)", quality, host, port)
+        fd = enc.stdout.fileno()
+        try:
+            while not self._stop.is_set() and not self._wake.is_set():
+                hdr = read_exact(fd, 4)
+                if hdr is None:
+                    LOG.warning("hw encoder eof")
+                    break
+                size = struct.unpack("<I", hdr)[0]
+                if size <= 0 or size > (8 << 20):
+                    LOG.warning("hw encoder bad record (%d)", size)
+                    break
+                data = read_exact(fd, size)
+                if data is None:
+                    LOG.warning("hw encoder truncated record")
+                    break
+                nals = split_annexb(data)
+                vcl = [n for n in nals if (n[0] & 0x1F) in (1, 5)]
+                if not vcl:
+                    for nal in nals:
+                        if (nal[0] & 0x1F) == 7:
+                            sps = nal
+                        elif (nal[0] & 0x1F) == 8:
+                            pps = nal
+                    continue
+                au = list(nals)
+                has_ps = any((n[0] & 0x1F) in (7, 8) for n in au)
+                if (vcl[0][0] & 0x1F) == 5 and not has_ps and sps and pps:
+                    au = [sps, pps] + au   # IDR 前补 SPS/PPS，方便中途加入
+                self._emit(au, sender)
+        finally:
+            sender.close()
+            try:
+                enc.kill()
+            except OSError:
+                pass
+            raw.kill()
+            for proc in (enc, raw):
+                try:
+                    proc.wait(timeout=1)
+                except Exception:
+                    pass
+            self._proc = None
 
     def _pump_direct(self, proc, host, port, quality):
         """ffmpeg 直接发 RTP：只读 -progress 的 frame/total_size 做遥测。"""
@@ -1246,7 +1382,9 @@ class App:
                                  cfg.media_fmt or PROFILE.get("media_fmt", ""),
                                  cfg.codec,
                                  cfg.mjpeg_helper or PROFILE.get("mjpeg_helper", ""),
-                                 cfg.rtp_direct)
+                                 cfg.rtp_direct,
+                                 cfg.hwenc_bin or PROFILE.get("hwenc_bin", ""),
+                                 cfg.hwenc_dir or PROFILE.get("hwenc_dir", ""))
         self.telemetry = Telemetry(self.streamer, self.mode)
         self.control = ControlServer(self, cfg.ctrl_port)
         self._cmd_sock = None
@@ -1473,8 +1611,12 @@ def main(argv=None):
     ap.add_argument("--mode", default="car", choices=["car", "drone"],
                     help="被控端自己的模式，控制端只负责显示（默认 car）")
     ap.add_argument("--codec", default=PROFILE.get("default_codec", "h264"),
-                    choices=["h264", "jpeg"],
-                    help="h264=编码后推流；jpeg=摄像头 JPEG 直出（低延迟，控制端需支持）")
+                    choices=["h264", "jpeg", "hw"],
+                    help="h264=软编推流；hw=H5 VE 硬编推流（需 cedar_ve + videolink_hwenc）；jpeg=JPEG 直出")
+    ap.add_argument("--hwenc-bin", default=PROFILE.get("hwenc_bin", ""),
+                    help="videolink_hwenc 可执行文件（hw 编码用）")
+    ap.add_argument("--hwenc-dir", default=PROFILE.get("hwenc_dir", ""),
+                    help="videolink_hwenc 所在目录（lib/ 下有 Allwinner 用户态库）")
     ap.add_argument("--mjpeg-helper", default=PROFILE.get("mjpeg_helper", ""),
                     help="videolink_mjpeg 可执行文件，JPEG 直出时用它读 V4L2")
     ap.add_argument("--rtp-direct", dest="rtp_direct", action="store_true",
