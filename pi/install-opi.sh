@@ -25,7 +25,7 @@ command -v media-ctl >/dev/null 2>&1 || {
 
 echo "==> 安装到 $DEST"
 $SUDO mkdir -p "$DEST" "$DEST/tools" "$STATE"
-$SUDO cp "$SRC/videolink_pi.py" "$SRC/videolink_pi_setup.py" "$SRC/videolink_mjpeg.c" "$DEST/"
+$SUDO cp "$SRC/videolink_pi.py" "$SRC/videolink_pi_setup.py" "$SRC/videolink_qr.py" "$SRC/videolink_mjpeg.c" "$DEST/"
 $SUDO cp "$SRC/tools/vl_ctl.py" "$DEST/tools/"
 $SUDO chmod 0755 "$DEST/videolink_pi.py" "$DEST/videolink_pi_setup.py" "$DEST/tools/vl_ctl.py"
 
@@ -34,9 +34,16 @@ $SUDO cc -O2 -Wall -o "$DEST/videolink_mjpeg" "$DEST/videolink_mjpeg.c"
 $SUDO chmod 0755 "$DEST/videolink_mjpeg"
 
 echo "==> 注册 systemd"
-$SUDO cp "$SRC/videolink-opi.service" "$SRC/videolink-pi-setup.service" /etc/systemd/system/
+$SUDO cp "$SRC/videolink-opi.service" "$SRC/videolink-pi-setup.service" \
+    "$SRC/videolink-pi-setup-force.service" /etc/systemd/system/
+$SUDO systemctl daemon-reload
 $SUDO systemctl daemon-reload
 $SUDO systemctl enable videolink-opi.service videolink-pi-setup.service
+# 配网热点/直连热点依赖 dnsmasq（NetworkManager 的 ipv4.method shared）
+if ! command -v dnsmasq >/dev/null 2>&1; then
+    echo "WARN: dnsmasq 未安装，VideoLink-Pi 配网热点/--direct 直连热点会启动失败"
+    echo "      sudo apt-get install -y dnsmasq && sudo systemctl disable --now dnsmasq"
+fi
 
 # 已经联网的板子不要再进配网模式（否则下次开机会把 WiFi 切成热点）
 if nmcli -t -f DEVICE,STATE dev status 2>/dev/null | grep -q '^wlan0:connected'; then

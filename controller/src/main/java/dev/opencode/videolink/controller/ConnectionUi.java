@@ -22,6 +22,7 @@ public final class ConnectionUi {
         final String[] items = new String[]{
                 "同 WiFi 自动发现",
                 "扫描二维码",
+                "被控端换 WiFi（引导）",
                 "手动输入 IP / 配对码"
         };
         new AlertDialog.Builder(activity)
@@ -33,6 +34,8 @@ public final class ConnectionUi {
                             AutoDiscovery.start(activity, true);
                         } else if (which == 1) {
                             activity.startActivity(new Intent(activity, QrScanActivity.class));
+                        } else if (which == 2) {
+                            activity.startActivity(new Intent(activity, WifiSetupActivity.class));
                         } else {
                             View panel = activity.findViewById(
                                     activity.getResources().getIdentifier(

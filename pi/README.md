@@ -223,6 +223,33 @@ python3 videolink_pi.py --profile orangepi --mode drone --direct
 没有 WiFi 时，也可以先让板子进配网热点 `VideoLink-Pi`（见上一节），
 再在手机浏览器打开 `http://10.42.0.1:8080/` 点深链。
 
+### 控制端 App 引导（推荐，MIX 2S / Android 9 实测）
+
+控制端「发现 → 被控端换 WiFi（引导）」会：
+
+1. 如果当前还连得到板子，发 `{"cmd":"wifi"}`；板子停流并启动
+   `videolink-pi-setup-force.service`（强制配网热点 `VideoLink-Pi`）；
+2. App 自动加入开放热点 `VideoLink-Pi`（Android 9 用 `WifiManager`，
+   系统弹窗点允许即可）；
+3. 读取板子已保存的 WiFi（`/saved.json`）；选已保存的直接连，或
+   「手动输入 SSID」输入新网络和密码；
+4. POST `/connect` 让板子连接，轮询 `/status.json` 最多 90 秒；
+5. 板子切到新网络、热点消失后，App 自动加入同一个 WiFi，启动控制端，
+   自动发现板子的新 IP。
+
+注意：
+
+- AP 模式下单射频网卡通常扫不了附近 WiFi，所以列表以板子**已保存的网络**
+  为主；新网络用「手动输入 SSID」。`/networks.json` 仍保留，但不阻塞引导。
+- 系统 WiFi 权限/连接弹窗需要人工点一次，这是 Android 的限制。
+- 配网热点依赖 `dnsmasq`；没装的话 AP 会起不来：
+  ```bash
+  sudo apt-get install -y dnsmasq
+  sudo systemctl disable --now dnsmasq   # 用 NetworkManager 自带的实例
+  ```
+- 控制端 manifest 开了 `usesCleartextTraffic`，否则 Android 9 会拒绝访问
+  `http://10.42.0.1`。
+
 ### 参考的现有项目
 
 - **KDE Connect / LocalSend / Sunshine**：同 LAN 的 mDNS/NSD 发现 + PIN/配对；

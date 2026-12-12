@@ -1564,6 +1564,23 @@ class App:
             if self.direct_ap is not None:
                 self.direct_ap.stop()
 
+    # -- 控制端引导配网 ---------------------------------------------------- #
+
+    def enter_setup_mode(self):
+        """停流并启动强制配网热点（videolink-pi-setup-force.service）。"""
+        LOG.info("controller requested WiFi setup")
+        try:
+            self.streamer.end()
+            self.streamer.join(3.0)
+        except Exception as exc:
+            LOG.warning("stop streamer before setup failed: %s", exc)
+        time.sleep(0.3)
+        try:
+            subprocess.run(["systemctl", "start", "--no-block",
+                            "videolink-pi-setup-force.service"], timeout=10)
+        except Exception as exc:
+            LOG.warning("setup service start failed: %s", exc)
+
     # -- 自动配对 ---------------------------------------------------------- #
 
     def pair_open(self, ip: str) -> bool:
@@ -1662,6 +1679,14 @@ class App:
         elif cmd == "stop":
             self.streamer.end()
             self.control._reply(addr, self.status_obj())
+
+        elif cmd == "wifi":
+            # 控制端 App 引导配网：先回包，再停流、起强制配网热点。
+            # 只能由已配对控制端（带 HMAC）触发。
+            self.control._reply(addr, {"ok": True, "setup": True,
+                                       "ssid": "VideoLink-Pi",
+                                       "addr": "10.42.0.1"})
+            threading.Thread(target=self.enter_setup_mode, daemon=True).start()
 
         elif cmd == "quality":
             self.streamer.set_quality(payload.get("quality") or "720p")

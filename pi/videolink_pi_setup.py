@@ -326,12 +326,34 @@ class Handler(BaseHTTPRequestHandler):
             # 让 Android / iOS 认为「需要登录」，从而自动弹出配网页
             self._send(302, b"", extra={"Location": f"http://{AP_ADDR}/"})
             return
-        if path == "/status.json":
+        if path in ("/status.json", "/status"):
             self._send(200, json.dumps({
                 "pairing": display(read_pairing()),
                 "provisioned": PROVISIONED.exists(),
                 "wlan": wlan_state(),
+                "error": ERROR_FILE.read_text().strip() if ERROR_FILE.exists() else "",
             }).encode(), "application/json")
+            return
+        if path in ("/networks.json", "/networks"):
+            nets = [{"ssid": s, "signal": sig, "security": sec}
+                    for s, sig, sec in scan_wifi()]
+            self._send(200, json.dumps({"networks": nets}).encode(), "application/json")
+            return
+        if path in ("/saved.json", "/saved"):
+            saved = []
+            _, out = nm("-t", "-f", "NAME,TYPE", "con", "show")
+            for line in out.splitlines():
+                name, _, typ = line.rpartition(":")
+                if typ == "802-11-wireless" and name and name != AP_CON:
+                    ssid = ""
+                    _, ssid_out = nm("-t", "-f", "802-11-wireless.ssid",
+                                     "con", "show", name)
+                    for sl in ssid_out.splitlines():
+                        if ":" in sl:
+                            ssid = sl.split(":", 1)[1].strip()
+                            break
+                    saved.append({"name": name, "ssid": ssid or name})
+            self._send(200, json.dumps({"saved": saved}).encode(), "application/json")
             return
         if path != "/":
             self._send(302, b"", extra={"Location": f"http://{AP_ADDR}/"})

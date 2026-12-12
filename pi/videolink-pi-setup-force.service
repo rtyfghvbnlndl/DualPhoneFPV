@@ -1,0 +1,13 @@
+[Unit]
+Description=VideoLink Pi 强制配网（控制端请求）
+Documentation=https://github.com/rtyfghvbnlndl/DualPhoneFPV
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/videolink-pi/videolink_pi_setup.py --force
+Restart=no
+TimeoutStopSec=25
+StandardOutput=journal
+StandardError=journal

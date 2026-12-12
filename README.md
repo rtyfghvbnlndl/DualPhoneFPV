@@ -99,12 +99,16 @@ HMAC-SHA256 签名；未配对/签名错误的包只回 `{"ok":false,"error":"au
 {"cmd":"status"}
 {"cmd":"start","host":"<控制端IP>","port":5000,"quality":"720p|1080p|ultra","tcp":false}
 {"cmd":"stop"}
+{"cmd":"wifi"}
 {"cmd":"quality","quality":"720p|1080p"}
 {"cmd":"bitrate","bps":3000000}
 {"cmd":"torch","on":true}
 {"cmd":"arm","on":true}
 {"cmd":"ctrl","x":0.0,"y":0.3,"r":0.0,"z":0.0}
 ```
+
+`wifi` 让被控端停流并进入强制配网热点 `VideoLink-Pi`，供控制端的
+「被控端换 WiFi（引导）」使用；只接受已配对控制端（带 HMAC）的请求。
 
 未签名 `discover` 在已配对设备上只返回 `{"ok":true,"pairing":true,"auto_pair":...}`，
 不泄露运行状态；配对窗口内或已配对的控制端会额外拿到 `name/mode/qualities/bitrates`
