@@ -426,7 +426,7 @@ class ControllerActivity : Activity(), SurfaceHolder.Callback {
             if (settingsPanel.visibility != View.VISIBLE) toggleFullscreen()
         }
 
-        btnDiscover.setOnClickListener { discover() }
+        btnDiscover.setOnClickListener { ConnectionUi.show(this) }
         btnConnect.setOnClickListener { connect() }
         btnStop.setOnClickListener { stopAll() }
         btnControl.setOnClickListener { setControlMode(!controlMode) }
@@ -1554,7 +1554,11 @@ class ControllerActivity : Activity(), SurfaceHolder.Callback {
         if (demoMode) return
         if (autoConnect) {
             autoConnect = false
-            connect()
+            if (etSource.text.toString().trim().isEmpty()) {
+                AutoDiscovery.start(this)
+            } else {
+                connect()
+            }
         } else if (autoStart) {
             autoStart = false
             val (w, h) = expectedSize(quality())
@@ -1563,6 +1567,9 @@ class ControllerActivity : Activity(), SurfaceHolder.Callback {
             applyVideoLayout()
             startTelemetry()
             startViewer(w, h)
+        } else if (!demoMode && etSource.text.toString().trim().isEmpty()) {
+            // 开发板没有屏幕：打开 App 先自动发现，首次连接会自动配对。
+            AutoDiscovery.start(this)
         }
     }
 

@@ -372,7 +372,9 @@ class RtpViewer(
         if (BuildConfig.DEBUG && pending.isNotEmpty()) {
             // 同机调试：源端和接收端共享 System.nanoTime 时基，RTP 90kHz 可直接还原管线延迟。
             val nowRtp = (System.nanoTime() / 1000L * 9L / 100L) and 0xFFFFFFFFL
-            val diff = (nowRtp - rtpTs) and 0xFFFFFFFFL
+            var diff = (nowRtp - rtpTs) and 0xFFFFFFFFL
+            if (diff > 0x7FFFFFFFL) diff -= 0x100000000L
+            if (diff < 0L) diff = 0L
             if (diff in 0L..(90L * 2000L)) {
                 latencyCounter++
                 if (latencyCounter % 30L == 0L) {

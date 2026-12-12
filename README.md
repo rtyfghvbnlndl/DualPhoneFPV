@@ -59,7 +59,17 @@ videolink/
 
 `controller` 模块是独立的 APK（`dev.opencode.videolink.controller`），按无人机地面站设计：
 
-- **发现/连接**：UDP 广播发现推流端，自动把自己的 WiFi IP 发给无人机端并开始观看；
+- **发现/连接**：三种方式，按现场条件自动/手动选择：
+  1. **同 WiFi 自动发现**：向全局广播 + 每个网卡的定向广播 + 上次地址单播发
+     `discover`，1.6 秒内收多台设备；一台直接连，多台弹选择框，没找到每 3 秒重试。
+     首次连接自动 `pair`，开发板没有屏幕也不需要手输配对码；
+  2. **二维码 / 深链**：`videolink://connect?host=...&token=...`；控制端内置
+     Camera1 + ZXing 扫码，不依赖 Play Services；板子上的 HTTP 页
+     `http://<板子IP>:8080/` 就是它的“屏幕”，也可以直接点页面上的深链；
+  3. **直连热点**：没有 WiFi 或路由器 AP 隔离时，板子开 `VideoLink-Pi` 热点，
+     二维码里带 `ssid/pass/host=10.42.0.1`，控制端扫码后按提示入网；
+- **解码兼容**：优先用系统 `video/avc` 解码器（小米 10 会选到 C2，老高通机
+  自动回落到 OMX），避免硬编码 `c2.qti.avc.decoder` 在 Android 9 上初始化失败；
 - **OSD 遥测**（叠加在画面上，全屏也可见）：
   - `DRONE` 无人机手机电量 / 充电 / 电池温度 / WiFi 信号 / 链路速率；
   - `GPS` 无人机端定位（未接飞控时）；接入 PX4 后自动切换为 `FC` 行（电压/电量/高度/速度/航向/卫星/模式/解锁状态）——字段已预留；
@@ -96,7 +106,9 @@ HMAC-SHA256 签名；未配对/签名错误的包只回 `{"ok":false,"error":"au
 {"cmd":"ctrl","x":0.0,"y":0.3,"r":0.0,"z":0.0}
 ```
 
-未签名 `discover` 在已配对设备上只返回 `{"ok":true,"pairing":true}`，不泄露状态。
+未签名 `discover` 在已配对设备上只返回 `{"ok":true,"pairing":true,"auto_pair":...}`，
+不泄露运行状态；配对窗口内或已配对的控制端会额外拿到 `name/mode/qualities/bitrates`
+（控制端用来填设备选择框和画质列表）。
 
 遥测（无人机端 → 地面端，UDP 5002，每秒）：
 

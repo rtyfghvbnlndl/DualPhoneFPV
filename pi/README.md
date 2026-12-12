@@ -128,6 +128,113 @@ sudo rm -f /var/lib/videolink-pi/paired
 
 > 安全提示：没被认领的设备对同网段是开放配对的（无头设备只能这样）；配好之后只认那台控制端。
 
+## 无屏幕连接：自动发现 / 二维码 / 直连热点
+
+开发板没有屏幕，配对码不能靠“看一眼设备”获得。现在的做法是三条路，按现场条件选：
+
+### 1. 同 WiFi 自动发现（首选，不需要配对码）
+
+控制端打开 App（或点「发现 → 同 WiFi 自动发现」）后会：
+
+1. 向 `255.255.255.255` 和每个网卡的**定向广播地址**发 `{"cmd":"discover"}`；
+2. 同时向“上次连过的地址”发一份**单播**，路由器禁广播/AP 隔离时仍有机会；
+3. 1.6 秒内收集多台设备的回复；只有一台直接连，多台弹选择框；
+4. 没找到就每 3 秒重试（自动 1 分钟，手动 15 秒）。
+
+首次连接时控制端没有令牌，`connect()` 会自动发 `{"cmd":"pair"}`；被控端在
+“还没被认领”或“开机窗口内”会直接回配对码，控制端保存后开始推流。
+**整个过程不需要屏幕，也不需要手输配对码。**
+
+被控端什么时候允许 `pair`：
+
+| 情况 | 允许 |
+|---|---|
+| 还没被任何控制端配对过（没有 `/var/lib/videolink-pi/paired`） | 是 |
+| 来自配网/直连热点 `10.42.0.x`（人就在设备旁边） | 是 |
+| 同一台控制端（IP 相同，重装 App 也算） | 是 |
+| 已配对其他设备，且超过开机窗口 | 否，回 `pair closed` |
+
+开机窗口用 `--pair-window` 调（默认 900 秒）。换一台新手机接管时，重启一次板子，
+在窗口内配对即可；或者删掉 `paired` 文件：
+
+```bash
+sudo rm -f /var/lib/videolink-pi/paired
+```
+
+> 安全提示：没被认领的设备对同网段是开放配对的（无头设备只能这样）；配好之后只认那台控制端。
+
+### 2. 二维码 / 深链（广播不通、换网、手动配对）
+
+二维码内容就是一条 URI（控制端 App 注册了 `videolink://` 深链）：
+
+```
+videolink://connect?host=192.168.10.105&port=5001&token=LPZ2CXW4&name=orangepi&mode=drone
+```
+
+`host` 可以省略：这时只保存配对码，让 App 自己广播发现主机，适合贴在板子上的
+“只含配对码”贴纸。直连模式会额外带 `ssid`/`pass`。
+
+板子上的 HTTP 页就是它的“屏幕”：
+
+```bash
+# 默认开启；浏览器打开 http://<板子IP>:8080/
+# 页面里有二维码、配对码、同 WiFi 地址，以及一个「直接连接」深链
+python3 videolink_pi.py --profile orangepi --mode drone
+```
+
+页面访问控制：
+
+- `127.0.0.1`、`10.42.0.x`（热点客户端）永远可看；
+- 配对窗口内（`--pair-window`）可看；
+- 已配对后，只有 `paired` 文件里记录的控制器 IP 可看，其他 IP 只看到“已配对”提示。
+
+如果不想开 HTTP，或者只想在 SSH 终端里扫，直接打印 ANSI 二维码：
+
+```bash
+sudo python3 /opt/videolink-pi/videolink_pi.py --print-qr
+# 输出 URI + 终端二维码，手机对着 SSH 窗口扫即可
+```
+
+也可以把它做成贴纸（开机时生成一次）：
+
+```bash
+sudo python3 /opt/videolink-pi/videolink_pi.py --print-qr > /tmp/pairing.txt
+# 或用 qrencode 生成 PNG/SVG 后打印
+qrencode -t PNG -o pairing-qr.png "videolink://connect?token=LPZ2CXW4&name=orangepi&mode=drone"
+```
+
+### 3. 直连热点（没有 WiFi / AP 隔离 / 广播完全不通）
+
+板子自己开一个热点，控制端连上后直接访问 `10.42.0.1`：
+
+```bash
+python3 videolink_pi.py --profile orangepi --mode drone --direct
+# 默认 SSID=VideoLink-Pi，开放网络；需要密码用 --direct-pass
+```
+
+启动后：
+
+- 板子用 NetworkManager 建 `videolink-direct` 连接（`802-11-wireless.mode ap` +
+  `ipv4.method shared`），地址固定 `10.42.0.1`；
+- 二维码/深链里带 `host=10.42.0.1&ssid=VideoLink-Pi&pass=...`；
+- 控制端扫二维码后按提示加入热点，再点「已加入，连接」；
+- 服务退出时会尝试恢复原来的 WiFi 连接（`nmcli connection up <原连接>`）。
+
+没有 WiFi 时，也可以先让板子进配网热点 `VideoLink-Pi`（见上一节），
+再在手机浏览器打开 `http://10.42.0.1:8080/` 点深链。
+
+### 参考的现有项目
+
+- **KDE Connect / LocalSend / Sunshine**：同 LAN 的 mDNS/NSD 发现 + PIN/配对；
+  本实现先用 UDP 广播（协议已存在），mDNS 可作为下一步增强。
+- **GoPro / DJI / IP Webcam**：设备自开热点，屏幕/贴纸上的二维码带 SSID、
+  密码和地址；控制端扫码入网。本实现的 `--direct` 就是这条路。
+- **ZXing**：控制端的二维码解码（`com.google.zxing:core`，Apache-2.0）；
+  没有引入 ZXing Android Embedded，避免给 APK 增加一套相机/资源。
+- **Android NSD / `WifiNetworkSpecifier` / `WifiNetworkSuggestion`**：
+  后续可把“手动加入热点”升级为 App 内自动入网；目前先用系统 WiFi 设置，
+  兼容 Android 5–14，避免 `bindProcessToNetwork` 影响视频 socket 的路由。
+
 ## 设备注册的模式与画质档位
 
 - `--mode car|drone`：**模式由被控端注册**，控制端只负责显示（不再让用户手选）。
@@ -171,6 +278,10 @@ python3 videolink_pi.py \
 ```
 
 - `--fps`、`--bitrate` 为 0 时用档位默认值（30fps；4/8/2 Mbps，与控制端 ABR 上限一致）
+- `--qr-http / --no-qr-http`：是否开连接信息页（默认开，端口 8080）
+- `--qr-port`、`--qr-bind`：信息页端口/绑定地址
+- `--print-qr`：打印 URI + 终端 ANSI 二维码后退出（配合 `sudo` 读配对码）
+- `--direct`、`--direct-ssid`、`--direct-pass`：开直连热点（默认 `VideoLink-Pi` 开放网络）
 - `--live-bitrate off|down|on`：控制端 ABR 下发 `{"cmd":"bitrate","bps":...}` 时怎么办。
   树莓派改码率必须重启 `rpicam-vid`，而相机重新初始化要 **~2.5 秒**（画面会卡一下），
   所以默认 `down`：只接受**大幅降码率**（≥8% 且 20 秒内最多一次），升码率留到下次换画质/重连时生效。

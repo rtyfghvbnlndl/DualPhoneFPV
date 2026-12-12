@@ -75,4 +75,6 @@ android {
 
 dependencies {
     add("compatImplementation", "androidx.multidex:multidex:2.0.1")
+    // 二维码解码（纯 Java，不依赖 Play Services；Camera1 预览由 QrScanActivity 提供）
+    implementation("com.google.zxing:core:3.5.3")
 }

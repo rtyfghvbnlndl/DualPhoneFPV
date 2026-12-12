@@ -40,6 +40,23 @@ import threading
 import time
 from pathlib import Path
 
+try:
+    from videolink_qr import DirectAp, QrServer, build_uri, local_ip, qr_bytes
+except ImportError:                      # 单独拷脚本调试时也能跑
+    DirectAp = QrServer = None
+    build_uri = qr_bytes = None
+
+    def local_ip():
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                s.connect(("8.8.8.8", 80))
+                return s.getsockname()[0]
+            finally:
+                s.close()
+        except OSError:
+            return "127.0.0.1"
+
 LOG = logging.getLogger("videolink")
 
 RTP_PT = 96
@@ -337,9 +354,9 @@ class RtpSender:
     def send_au(self, nals):
         if not nals:
             return
-        now = time.monotonic()
-        self.ts = (self.ts + max(1, int((now - self.t_last) * 90000))) & 0xFFFFFFFF
-        self.t_last = now
+        # RTP 时间戳用墙钟（90kHz），控制端才能算真实 e2e 时延。
+        # 手机端 H264Sender 也是这个约定；用单调时钟会让 e2e 显示成天文数字。
+        self.ts = int(time.time() * 90000) & 0xFFFFFFFF
         last = len(nals) - 1
         for idx, nal in enumerate(nals):
             self._send_nal(nal, idx == last)
@@ -700,6 +717,8 @@ class Streamer:
         self._bps_at = 0.0
         self._ignored_bps = 0
         self._proc = None
+        self._raw = None
+        self._starting = False
         self._sock_tcp = None
 
     # -- 外部接口 ---------------------------------------------------------- #
@@ -714,12 +733,14 @@ class Streamer:
         with self._lock:
             # 控制端在等首帧时会连续重发 start；参数没变就别重启编码器，
             # 否则每次重启都会推迟首帧，反过来触发更多 start。
-            if (self.streaming and host == self.host and port == self.port
+            if ((self.streaming or self._starting)
+                    and host == self.host and port == self.port
                     and bool(tcp) == self.tcp and quality == self.quality
                     and (not codec or codec == self.codec)):
-                LOG.debug("start ignored: already streaming %s -> %s:%s",
+                LOG.debug("start ignored: already streaming/starting %s -> %s:%s",
                           quality, host, port)
                 return
+            self._starting = True
             self.host, self.port, self.tcp = host, port, bool(tcp)
             if quality in SIZES:
                 self.quality = quality
@@ -789,6 +810,15 @@ class Streamer:
     def close(self):
         self._stop.set()
         self._wake.set()
+        # read_exact() 可能正阻塞在编码器 stdout 上；先杀掉编码器让它返回 EOF，
+        # 否则 systemd stop 会一直等到 join 超时。raw(ffmpeg) 由 _pump 的
+        # finally 正常 terminate，避免把 sun6i_csi 留在半开状态。
+        proc = self._proc
+        if proc is not None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
 
     def join(self, timeout: float = 6.0):
         if self._thread.is_alive():
@@ -814,6 +844,7 @@ class Streamer:
                 self._wake.wait(1.0)
             finally:
                 self.streaming = False
+                self._starting = False
                 self._kill_proc()
                 self._close_tcp()
 
@@ -949,19 +980,26 @@ class Streamer:
             env["LD_LIBRARY_PATH"] = libdir + (":" + env["LD_LIBRARY_PATH"]
                                                if env.get("LD_LIBRARY_PATH") else "")
         LOG.info("hw encoder: %s | %s", " ".join(raw_cmd), " ".join(enc_cmd))
+        rawlog = open("/tmp/videolink_raw.log", "ab", buffering=0)
         raw = subprocess.Popen(raw_cmd, stdout=subprocess.PIPE,
-                               stderr=subprocess.DEVNULL)
+                               stderr=rawlog)
+        # 编码器的 debug 日志走 stderr。必须持续消费/重定向，否则 64KB
+        # 管道写满后编码器会卡死，表现为 bad record(0) 和反复重连。
+        hwlog = open("/tmp/videolink_hwenc.log", "ab", buffering=0)
         try:
             enc = subprocess.Popen(enc_cmd, stdin=raw.stdout,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=hwlog,
                                    cwd=self.hwenc_dir, env=env)
         except OSError as exc:
             LOG.error("hw encoder spawn failed: %s", exc)
             raw.kill()
+            rawlog.close()
+            hwlog.close()
             self._wake.wait(3.0)
             return
         raw.stdout.close()
         self._proc = enc
+        self._raw = raw
         sender = RtpSender(host, port, fps)
         sps = pps = None
         self.streaming = True
@@ -1009,6 +1047,12 @@ class Streamer:
                 except Exception:
                     pass
             self._proc = None
+            self._raw = None
+            for fh in (hwlog, rawlog):
+                try:
+                    fh.close()
+                except OSError:
+                    pass
 
     def _pump_direct(self, proc, host, port, quality):
         """ffmpeg 直接发 RTP：只读 -progress 的 frame/total_size 做遥测。"""
@@ -1133,6 +1177,18 @@ class Streamer:
 
     def _kill_proc(self):
         proc, self._proc = self._proc, None
+        raw, self._raw = self._raw, None
+        if raw is not None and raw is not proc:
+            # ffmpeg 采集进程优先 SIGTERM，避免 CSI 半开
+            try:
+                if raw.poll() is None:
+                    raw.terminate()
+                    try:
+                        raw.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        raw.kill()
+            except Exception:
+                pass
         if proc is None:
             return
         # 先 SIGTERM 让 ffmpeg / videolink_mjpeg 正常关闭 V4L2。
@@ -1318,8 +1374,18 @@ class ControlServer:
             # 未配对时只允许 discover / pair，且不泄露状态（与 App 行为一致）
             cmd0 = envelope.get("cmd")
             if cmd0 == "discover":
-                self._reply(addr, {"ok": True, "pairing": bool(token),
-                                   "auto_pair": self.app.pair_open(ip)})
+                # 未配对时只给身份/能力，不给运行状态；配对窗口内或已配对
+                # 的控制端可以拿到完整 status（含 qualities/bitrates）。
+                reply = {"ok": True, "pairing": bool(token),
+                         "auto_pair": self.app.pair_open(ip),
+                         "name": socket.gethostname(),
+                         "mode": self.app.mode}
+                if not token or self.app.qr_allow(ip):
+                    st = self.app.status_obj()
+                    st["paired"] = bool(token)
+                    st.update(reply)
+                    reply = st
+                self._reply(addr, reply)
             elif cmd0 == "pair":
                 self.app.handle_pair(addr, ip)
             else:
@@ -1391,6 +1457,24 @@ class App:
         self.started_at = time.time()
         self.paired_file = Path(cfg.state_dir) / "paired"
         self.pair_deadline = self.started_at + max(0, cfg.pair_window)
+        self.direct_ap = None
+        self.qr = None
+
+    def qr_host(self) -> str:
+        if self.direct_ap is not None and self.direct_ap.started:
+            return "10.42.0.1"
+        return local_ip()
+
+    def qr_allow(self, ip: str) -> bool:
+        if ip.startswith("127.") or ip.startswith("10.42.0."):
+            return True
+        try:
+            recorded = self.paired_file.read_text().split()[0]
+        except (OSError, IndexError):
+            recorded = ""
+        if recorded and recorded == ip:
+            return True
+        return self.pair_open(ip)
 
     def run(self):
         LOG.info("pairing code: %s", self.pairing.display)
@@ -1398,6 +1482,31 @@ class App:
         self.streamer.start()
         self.telemetry.start()
         self.control.start()
+
+        if getattr(self.cfg, "direct", False) and DirectAp is not None:
+            self.direct_ap = DirectAp(self.cfg.direct_ssid, self.cfg.direct_pass)
+            if not self.direct_ap.start():
+                LOG.warning("direct AP unavailable; staying on station WiFi")
+                self.direct_ap = None
+
+        if getattr(self.cfg, "qr_http", True) and QrServer is not None:
+            direct = self.direct_ap is not None and self.direct_ap.started
+            self.qr = QrServer(
+                token=self.pairing.token,
+                name=socket.gethostname(),
+                mode=self.mode,
+                port=self.cfg.ctrl_port,
+                http_port=self.cfg.qr_port,
+                bind=self.cfg.qr_bind,
+                host_provider=self.qr_host,
+                allow_provider=self.qr_allow,
+                direct_ssid=self.cfg.direct_ssid if direct else "",
+                direct_pass=self.cfg.direct_pass if direct else "",
+                direct=direct,
+            )
+            self.qr.start()
+            LOG.info("connect page: http://%s:%d/  pairing=%s",
+                     self.qr_host(), self.cfg.qr_port, self.pairing.display)
 
         if self.cfg.autostart and self.cfg.host:
             self.streamer.begin(self.cfg.host, self.cfg.stream_port,
@@ -1422,10 +1531,14 @@ class App:
                 pass
         finally:
             LOG.info("bye")
+            if self.qr is not None:
+                self.qr.stop()
             self.control.close()
             self.telemetry.close()
             self.streamer.close()
             self.streamer.join(6.0)
+            if self.direct_ap is not None:
+                self.direct_ap.stop()
 
     # -- 自动配对 ---------------------------------------------------------- #
 
@@ -1502,7 +1615,11 @@ class App:
             if not payload.get("seq") and cmd == "discover":
                 self.control._reply(addr, {"ok": True, "pairing": True})
                 return
-            self.control._reply(addr, self.status_obj())
+            st = self.status_obj()
+            st["name"] = socket.gethostname()
+            st["pairing"] = bool(self.pairing.token)
+            st["auto_pair"] = self.pair_open(addr[0])
+            self.control._reply(addr, st)
 
         elif cmd == "start":
             host = payload.get("host") or addr[0]
@@ -1626,6 +1743,24 @@ def main(argv=None):
                     help="关闭 ffmpeg 直发 RTP，回到 Python 打包")
     ap.add_argument("--pair-window", type=int, default=900,
                     help="开机后多少秒内允许免配对码自动配对（默认 900）")
+    ap.add_argument("--qr-http", dest="qr_http", action="store_true", default=True,
+                    help="启动连接信息页（二维码 + videolink:// 深链，默认开）")
+    ap.add_argument("--no-qr-http", dest="qr_http", action="store_false",
+                    help="关闭连接信息页")
+    ap.add_argument("--qr-port", type=int, default=8080,
+                    help="连接信息页端口（默认 8080）")
+    ap.add_argument("--qr-bind", default="0.0.0.0",
+                    help="连接信息页绑定地址（默认 0.0.0.0）")
+    ap.add_argument("--qr-host", default="",
+                    help="二维码里写的主机地址；默认自动取默认路由 IP")
+    ap.add_argument("--print-qr", action="store_true",
+                    help="打印配对二维码（终端 ANSI）后退出，方便从 SSH 里扫")
+    ap.add_argument("--direct", action="store_true",
+                    help="开直连热点（无 WiFi / 广播不通时用），默认开放网络")
+    ap.add_argument("--direct-ssid", default="VideoLink-Pi",
+                    help="直连热点 SSID（默认 VideoLink-Pi）")
+    ap.add_argument("--direct-pass", default="",
+                    help="直连热点密码；留空为开放网络")
     ap.add_argument("--live-bitrate", default="down", choices=["off", "down", "on"],
                     help="ABR 码率指令：off=不重启编码器，down=只接受降码率(默认)，on=都接受")
     ap.add_argument("--denoise", default="cdn_off",
@@ -1659,6 +1794,24 @@ def main(argv=None):
         if cfg.reset_pairing:
             store.reset()
         print(store.display)
+        return 0
+
+    if cfg.print_qr:
+        if build_uri is None:
+            print("videolink_qr.py missing (need it next to videolink_pi.py)")
+            return 1
+        store = PairingStore(Path(cfg.state_dir) / "pairing")
+        direct = bool(cfg.direct)
+        host = "10.42.0.1" if direct else (cfg.qr_host or local_ip())
+        uri = build_uri(host, cfg.ctrl_port, store.token,
+                        socket.gethostname(), cfg.mode,
+                        cfg.direct_ssid if direct else "",
+                        cfg.direct_pass if direct else "")
+        print(uri)
+        if qr_bytes is not None:
+            data = qr_bytes(uri, "ANSIUTF8")
+            if data:
+                print(data.decode("utf-8", "replace"))
         return 0
 
     App(cfg).run()
