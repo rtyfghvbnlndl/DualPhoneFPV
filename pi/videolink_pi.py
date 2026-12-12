@@ -1016,8 +1016,21 @@ class Streamer:
         self.last_frame_at = time.time()
         LOG.info("streaming %s -> %s:%s (hw)", quality, host, port)
         fd = enc.stdout.fileno()
+        last_data = time.monotonic()
         try:
             while not self._stop.is_set() and not self._wake.is_set():
+                # 编码器偶尔会卡在 VE 等中断里（进程 D 状态，SIGKILL 也没用）。
+                # 用 select 做 4 秒无数据看门狗：切回 libx264，至少画面还在。
+                try:
+                    ready, _, _ = select.select([fd], [], [], 1.0)
+                except (OSError, ValueError):
+                    break
+                if not ready:
+                    if time.monotonic() - last_data > 4.0:
+                        LOG.warning("hw encoder stalled 4s, fallback to libx264")
+                        self.codec = "h264"
+                        break
+                    continue
                 hdr = read_exact(fd, 4)
                 if hdr is None:
                     LOG.warning("hw encoder eof")
@@ -1030,6 +1043,7 @@ class Streamer:
                 if data is None:
                     LOG.warning("hw encoder truncated record")
                     break
+                last_data = time.monotonic()
                 nals = split_annexb(data)
                 vcl = [n for n in nals if (n[0] & 0x1F) in (1, 5)]
                 if not vcl:
