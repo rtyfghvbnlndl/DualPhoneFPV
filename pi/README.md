@@ -370,6 +370,22 @@ python3 videolink_pi.py --profile orangepi --codec h264 # 强制软编
 注意：Allwinner 编码器的码率由它自己的配置决定（约 4 Mbit/s），
 控制端的 ABR/码率指令在 `hw` 模式下会被忽略（日志里会写）。
 
+### VE 卡死时的自动回落
+
+H5 的 VE 偶发会卡在“等一帧编码完成”的中断里，`videolink_hwenc` 进程进入
+D 状态（`SIGKILL` 也杀不掉）。这时 `videolink_pi.py` 的 4 秒无数据看门狗会：
+
+1. 记录 `hw encoder stalled 4s, fallback to libx264`；
+2. 杀掉采集端 ffmpeg、释放 `/dev/video0`；
+3. 自动切到 libx264 继续推流（720p 约 12–15fps，480p 约 25fps）。
+
+卡死的 hwenc 进程会一直占着 12MB 左右的 CMA，直到重启；所以调试时不要
+连续快速 start/stop。正常使用（一次连接、一直推流）不受影响。要强制软编：
+
+```bash
+python3 videolink_pi.py --profile orangepi --codec h264
+```
+
 ## 优雅退出与 CSI 驱动
 
 之前 `systemctl stop` 会直接把 ffmpeg `SIGKILL`，`sun6i_csi` 有时会卡在半开状态，
